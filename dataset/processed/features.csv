@@ -1,0 +1,3 @@
+container_id,timestamp,total_events,exec_count,sensitive_file_access,falco_alerts,root_activity,network_events,container_starts,container_stops
+83b29781c795be83faf80cd8a0a3d3744f18516b66cce6c9da5759af110d2dfe,2026-12-06 10:22:00+00:00,8,0,0,0,0,2,1,2
+host,2026-12-06 10:14:00+00:00,1,0,1,1,1,0,0,0
