@@ -1,4 +1,5 @@
 
+import argparse
 from pathlib import Path
 import json
 import joblib
@@ -22,12 +23,12 @@ from sklearn.metrics import (
 
 ROOT = Path(__file__).resolve().parents[3]
 
-DATA_DIR = ROOT / "dataset" / "realtime"
+DATA_DIR = ROOT / "dataset" / "realtime" / "archive"
 OUTPUT_DIR = ROOT / "ml" / "unsw_nb15"
 
 # The filenames are reversed relative to their actual partition sizes.
-TRAIN_FILE = DATA_DIR / "UNSW_NB15_testing-set.csv"
-TEST_FILE = DATA_DIR / "UNSW_NB15_training-set.csv"
+TRAIN_FILE = "UNSW_NB15_testing-set.csv"
+TEST_FILE = "UNSW_NB15_training-set.csv"
 
 MODEL_DIR = OUTPUT_DIR / "models"
 RESULT_DIR = OUTPUT_DIR / "results"
@@ -41,11 +42,22 @@ CATEGORICAL_FEATURES = ["proto", "service", "state"]
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
+    data_dir = parser.parse_args().data_dir
     print("========== UNSW-NB15 ISOLATION FOREST ==========")
 
     print("\nLoading datasets...")
-    train_df = pd.read_csv(TRAIN_FILE)
-    test_df = pd.read_csv(TEST_FILE)
+    train_df = pd.read_csv(data_dir / TRAIN_FILE)
+    test_df = pd.read_csv(data_dir / TEST_FILE)
+    for role, name, df, expected in (
+        ("Train", TRAIN_FILE, train_df, (175341, 56000, 119341)),
+        ("Evaluate", TEST_FILE, test_df, (82332, 37000, 45332)),
+    ):
+        counts = (len(df), (df[TARGET] == 0).sum(), (df[TARGET] == 1).sum())
+        print(f"{role} {name}: rows={counts[0]}, normal={counts[1]}, attack={counts[2]}")
+        if counts != expected:
+            raise ValueError(f"Unexpected {role} partition: expected rows/normal/attack {expected}")
 
     X_train = train_df.drop(columns=DROP_COLUMNS + [TARGET])
     y_train = train_df[TARGET].astype(int)

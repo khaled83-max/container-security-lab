@@ -1,0 +1,24 @@
+{
+  "interface": "br-cde846bb1ba8",
+  "docker_network": "vulnlab_labnet",
+  "output": "results/unsw/phase1_baseline_20261223T163907Z_3692.csv",
+  "ip_family": "ipv4",
+  "include_cidr": [
+    "172.18.0.0/16"
+  ],
+  "exclude_multicast": true,
+  "flow_timeout": 30.0,
+  "cleanup_interval": 5.0,
+  "run_id": "phase1_baseline_20261223T163907Z_3692",
+  "collector_version": "V3",
+  "schema_version": "3.1",
+  "capture_filter": "tcp or udp",
+  "capture_start": "2026-12-23T16:39:10.836875+00:00",
+  "capture_end": "2026-12-23T16:40:27.825402+00:00",
+  "counters": {
+    "packets": 241,
+    "accepted": 241,
+    "excluded": 0,
+    "flows": 20
+  }
+}
