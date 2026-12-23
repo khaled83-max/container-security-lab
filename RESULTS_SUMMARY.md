@@ -115,6 +115,36 @@ Defaults: four anomalous ports with at least four alerts or ten alerts in 60 sec
 - Traffic from one lab cannot establish production performance. TCP client fingerprints and workload mix can affect scores. Flow telemetry cannot confirm HTTP paths or status codes; use access logs or WAF telemetry.
 - The runner shuts down capture first, drains the scorer, then finalizes incidents. Docker metadata is best effort and enrichment is disabled during historical replay.
 
+## Real-Traffic Out-of-Distribution Field Test (Frozen v1)
+
+[real_benign_20261223T220039Z](results/real_traffic/real_benign_20261223T220039Z/) · All traffic was benign. The single-client LOF model and its q99 threshold stayed frozen.
+
+**Pipeline: PASSED.** `af_packet` received, accepted and exported 15,741 packets (15,741/15,741 reconciled). Zero kernel or queue drops, decode errors or incomplete TCP flows. Shutdown flushed 0 flows. Export delay p50/p95/p99: 2.50 / 3.00 / 3.02 s. Live alert latency min/median/p95/max: 2.09 / 2.82 / 3.29 / 4.43 s. Docker lookup succeeded.
+
+**Model and correlator: three OOD gaps.**
+
+**1. Client and workload shift.** False positives rose to 6.66% (63/946). Alert scores, min/median/max: 0.425 / 1.053 / 137.748.
+
+|Population|Alerts / flows|FPR|Alert score range|
+|---|---:|---:|---:|
+|k6 keep-alive (:80, >1 s)|10/10|100.00%|102.91–137.75|
+|k6 egress HTTPS (`34.49.170.206:443`, service `-`)|2/2|100.00%|39.03–42.40|
+|BusyBox wget (`172.18.0.7:80`)|9/60|15.00%|0.43–2.36|
+|k6 short (`172.18.0.8:80`, ≤1 s)|42/874|4.81%|0.46–3.73|
+
+wget peaked at 9 alerts in 60 s. The common TCP teardown pattern shifted from curl/Python’s 7/5 source/destination packets (544/1,188 bytes) to 6/6 for wget and short k6 flows (487–488/1,249 bytes; means 81/208). The two HTTPS flows show unmodeled egress, with too few samples to estimate a stable rate.
+
+**2. Single-port false incident.** Two synchronized waves of five k6 keep-alive closures alone triggered `burst` (`min_burst_alerts=10`) after 20.04 s. `port_sweep` required four distinct ports and never fired. Both records refer to incident `c459843064e74e0584414cd7bdbe9b0e`:
+
+|Record|Alerts|Ports|Mean / max score|
+|---|---:|---|---:|
+|opened|10|80|119.91 / 137.75|
+|closed|54|80, 443|24.57 / 137.75|
+
+**3. Ephemeral IP reuse.** According to the run chronology, `real-k6-keepalive` exited with `--rm` and released `172.18.0.8` before lookup. Docker resolved its new owner, `real-k6-short`, misattributing the opening flows.
+
+**Deferred v2 work:** diversify clients and keep-alive training examples, scope egress, gate bursts by port diversity or alert-to-flow ratio, and compare container `StartedAt` with `flow_end` before attribution. Frozen v1 remains in shadow mode; `alerts.jsonl` and `incidents.jsonl` are the handoff to Wazuh and Streamlit.
+
 ## Reproduction from the repository root
 
 ```bash

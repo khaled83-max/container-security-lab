@@ -11,6 +11,86 @@ if not __package__:
 from ml.docker_ids.backtest_incidents import RESULTS, incident_table, pct
 
 
+def field_test(results):
+    run = results / "real_traffic/real_benign_20261223T220039Z"
+    manifest = json.loads((run / "flows.csv.manifest.json").read_text())
+    flows = pd.read_csv(run / "flows.csv")
+    alerts = pd.read_json(run / "alerts.jsonl", lines=True, convert_dates=False).rename(
+        columns={"sport": "src_port", "dsport": "dst_port"})
+    opened, closed = map(json.loads, (run / "incidents.jsonl").read_text().splitlines())
+    keys = ["src_ip", "dst_ip", "src_port", "dst_port", "proto", "flow_end"]
+    x = flows.merge(alerts[keys + ["anomaly_score", "src_alerts_60s"]],
+                    on=keys, how="outer", validate="one_to_one")
+    http = x.dst_port.eq(80)
+    groups = {
+        "k6 keep-alive (:80, >1 s)": http & x.dur.gt(1),
+        "k6 egress HTTPS (`34.49.170.206:443`, service `-`)":
+            x.dst_ip.eq("34.49.170.206") & x.dst_port.eq(443) & x.service.eq("-"),
+        "BusyBox wget (`172.18.0.7:80`)": http & x.src_ip.eq("172.18.0.7"),
+        "k6 short (`172.18.0.8:80`, ≤1 s)": http & x.src_ip.eq("172.18.0.8") & x.dur.le(1),
+    }
+    if not (sum(groups.values()).eq(1).all() and len(x) == len(flows) == manifest["flows_exported"]
+            and x.anomaly_score.count() == len(alerts)
+            and manifest["packet_accounting_reconciled"]
+            and manifest["packets_received"] == manifest["packets_accepted"]
+            == manifest["packets_exported"] == (x.spkts + x.dpkts).sum()
+            and all(manifest[k] == 0 for k in ("kernel_capture_drops", "queue_drops",
+                                               "packet_decode_errors", "incomplete_tcp_flows"))
+            and opened["incident_id"] == closed["incident_id"]
+            and (opened["status"], closed["status"]) == ("opened", "closed")):
+        raise ValueError("Frozen field test evidence failed reconciliation")
+    latency = alerts.detection_latency_sec
+    scores = alerts.anomaly_score
+    packets = manifest["packets_exported"]
+    delays = " / ".join(f"{manifest[f'export_delay_p{q}']:.2f}" for q in (50, 95, 99))
+    lines = [
+        "## Real-Traffic Out-of-Distribution Field Test (Frozen v1)", "",
+        f"[{run.name}](results/real_traffic/{run.name}/) · All traffic was benign. "
+        "The single-client LOF model and its q99 threshold stayed frozen.", "",
+        f"**Pipeline: PASSED.** `{manifest['capture_engine']}` received, accepted and exported "
+        f"{packets:,} packets ({packets:,}/{packets:,} reconciled). Zero kernel or queue drops, "
+        f"decode errors or incomplete TCP flows. Shutdown flushed {manifest['flows_shutdown_flushed']} flows. "
+        f"Export delay p50/p95/p99: {delays} s. Live alert latency min/median/p95/max: "
+        f"{latency.min():.2f} / {latency.median():.2f} / {latency.quantile(.95):.2f} / "
+        f"{latency.max():.2f} s. Docker lookup succeeded.", "",
+        "**Model and correlator: three OOD gaps.**", "",
+        f"**1. Client and workload shift.** False positives rose to {pct(len(alerts)/len(x))} "
+        f"({len(alerts)}/{len(x)}). Alert scores, min/median/max: "
+        f"{scores.min():.3f} / {scores.median():.3f} / {scores.max():.3f}.", "",
+        "|Population|Alerts / flows|FPR|Alert score range|", "|---|---:|---:|---:|",
+    ]
+    for label, mask in groups.items():
+        values = x.loc[mask, "anomaly_score"].dropna()
+        lines.append(f"|{label}|{len(values)}/{mask.sum()}|{pct(len(values)/mask.sum())}|"
+                     f"{values.min():.2f}–{values.max():.2f}|")
+    wget_peak = int(x.loc[x.src_ip.eq("172.18.0.7"), "src_alerts_60s"].max())
+    lines.extend([
+        "", f"wget peaked at {wget_peak} alerts in 60 s. The common TCP teardown pattern shifted "
+        "from curl/Python’s 7/5 source/destination packets (544/1,188 bytes) to 6/6 for wget "
+        "and short k6 flows (487–488/1,249 bytes; means 81/208). The two HTTPS flows show "
+        "unmodeled egress, with too few samples to estimate a stable rate.", "",
+        f"**2. Single-port false incident.** Two synchronized waves of five k6 keep-alive closures "
+        f"alone triggered `{opened['trigger_rule']}` (`min_burst_alerts=10`) after "
+        f"{opened['time_to_incident_sec']:.2f} s. `port_sweep` required four distinct ports and "
+        f"never fired. Both records refer to incident `{opened['incident_id']}`:", "",
+        "|Record|Alerts|Ports|Mean / max score|", "|---|---:|---|---:|",
+    ])
+    for record in (opened, closed):
+        ports = ", ".join(map(str, record["sample_dst_ports"]))
+        lines.append(f"|{record['status']}|{record['alert_count']}|{ports}|"
+                     f"{record['mean_anomaly_score']:.2f} / {record['max_anomaly_score']:.2f}|")
+    lines.extend([
+        "", "**3. Ephemeral IP reuse.** According to the run chronology, `real-k6-keepalive` "
+        "exited with `--rm` and released `172.18.0.8` before lookup. Docker resolved its new "
+        f"owner, `{opened['src_container']['container_name']}`, misattributing the opening flows.", "",
+        "**Deferred v2 work:** diversify clients and keep-alive training examples, scope egress, "
+        "gate bursts by port diversity or alert-to-flow ratio, and compare container `StartedAt` "
+        "with `flow_end` before attribution. Frozen v1 remains in shadow mode; `alerts.jsonl` "
+        "and `incidents.jsonl` are the handoff to Wazuh and Streamlit.", "",
+    ])
+    return lines
+
+
 def build(results=RESULTS):
     p3 = pd.read_csv(results / "phase3/metrics.csv")
     p4 = pd.read_csv(results / "phase4/generalization_metrics.csv")
@@ -107,7 +187,7 @@ def build(results=RESULTS):
                   "codes; use access logs or WAF telemetry.",
                   "- The runner shuts down capture first, drains the scorer, then finalizes incidents. "
                   "Docker metadata is best effort and enrichment is disabled during historical replay.",
-                  "", "## Reproduction from the repository root", "", "```bash",
+                  "", *field_test(results), "## Reproduction from the repository root", "", "```bash",
                   ".venv/bin/python -B -m unittest discover -s tests -p 'test_phase*.py'",
                   ".venv/bin/python -B ml/docker_ids/backtest_incidents.py",
                   ".venv/bin/python -B scripts/run_shadow_ids.py --dry-run",
