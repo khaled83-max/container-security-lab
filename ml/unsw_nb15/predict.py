@@ -1,4 +1,6 @@
 import argparse
+import hashlib
+import json
 import sys
 from pathlib import Path
 
@@ -50,27 +52,37 @@ def score_flows(model, df, threshold=0.0):
     if X.empty:
         return df.assign(prediction=pd.Series(dtype=int), anomaly_score=pd.Series(dtype=float),
                          label_text=pd.Series(dtype=str))
-    raw_predictions = model.predict(X)
-    prediction = (raw_predictions == -1).astype(int)
     anomaly_score = -model.decision_function(X)
-    if threshold != 0.0:
-        prediction = (anomaly_score > threshold).astype(int)
+    prediction = (anomaly_score > threshold).astype(int)
+    if threshold == 0.0 and not np.array_equal(prediction, model.predict(X) == -1):
+        raise ValueError("Detector labels disagree with its zero threshold")
     return df.assign(prediction=prediction, anomaly_score=anomaly_score,
                      label_text=np.where(prediction == 1, "Anomaly", "Normal"))
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Score UNSW flows with an Isolation Forest")
+    parser = argparse.ArgumentParser(description="Score flows with a fitted anomaly detector")
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, help="Fresh CSV path; omit for summary only")
     parser.add_argument("--model", type=Path, default=MODEL_PATH)
-    parser.add_argument("--threshold", type=float, default=0.0)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--threshold", type=float, default=0.0)
+    group.add_argument("--use-model-threshold", action="store_true",
+                       help="Use recommended_threshold from the model's .metadata.json")
     args = parser.parse_args(argv)
     if args.output and args.output.exists():
         parser.error(f"Refusing to overwrite {args.output}")
+    if args.use_model_threshold:
+        try:
+            meta = json.loads(args.model.with_suffix(".metadata.json").read_text())
+            if "sha256" in meta and hashlib.sha256(args.model.read_bytes()).hexdigest() != meta["sha256"]:
+                parser.error("Model SHA-256 mismatch")
+            args.threshold = float(meta["recommended_threshold"])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            parser.error(f"Invalid model threshold metadata: {exc}")
     model = joblib.load(args.model)
     if not hasattr(model, "score_samples"):
-        parser.error("Expected a fitted Isolation Forest pipeline")
+        parser.error("Expected a fitted anomaly detector pipeline")
     try:
         df = pd.read_csv(args.input)
     except pd.errors.EmptyDataError:

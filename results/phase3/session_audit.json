@@ -1,0 +1,54 @@
+{
+  "splits": {
+    "train": [
+      "benign_09e4b9dc44ca40b2ba3ce99f0a7c0fc0",
+      "benign_2139550ccf2b40c0aeff6263b9dc4728",
+      "benign_2223061fa9e24071a92a39043825e43c",
+      "benign_25cd95173c2248459c625627bc1fd588",
+      "benign_294b6856dfab4814bff0cf57d803b0a2",
+      "benign_3ac0d0e4253f481592f69ca92a2e566d",
+      "benign_3bd4635e0d08422eac6ea310f06a62aa",
+      "benign_3dd36868bb9b450f95d0ce8b07b76c36",
+      "benign_549bab18e3b54b8997b94fbf41cd7bd8",
+      "benign_7d58ef8896624a65827ceeb57c4b32cc",
+      "benign_8d1ef3b9933f493795341bfeb6186965",
+      "benign_9c97c0a82ff14cba818c399d4868c78c",
+      "benign_a951493b00e040a69845182a2effab04",
+      "benign_b762a2025b4546febd2069a42b9f1e6e",
+      "benign_e344ffe7653849e48950512dfd3569d5",
+      "benign_e795c952ad74424dab735abdbd69b25e",
+      "benign_e8123906511146dba3b6049722058edf",
+      "benign_f3c6df6a1fe348908e144935a3d6f9ee"
+    ],
+    "validation": [
+      "benign_0316edf14c3b423d86c7a30010b6ecaa",
+      "benign_32aaf742f7b84bc8a54890a66896eca7",
+      "benign_51b3a660aba4407cae84a3da19ff2a59",
+      "benign_59e8b4d04afc4d2d981247632568295b",
+      "benign_cce7c2baffe5413d9560978e49b8e44a",
+      "benign_e2bf555914f0416b9771c355367bcd79"
+    ],
+    "test": [
+      "benign_24311a39d78a4064a2acc920e3e2dc3e",
+      "benign_268dcc1c1ee947fb84a7ac9accdc8999",
+      "benign_43d4dc2b73fd4d2099979738be320b6b",
+      "benign_47c7c05f401847fda56fa2dc5772644e",
+      "benign_aeb7f55fda1b4e658d4b6d80f46d006c",
+      "benign_eb5e9248209348ba8c3c44d3aba7fe8b"
+    ],
+    "stress": [
+      "benign_26d119df86c6463f9fe7767ed50253d6",
+      "benign_aec89df8673c421592327a21e2298d19",
+      "benign_dfcdff727bde46b39e0c1d424674ac02"
+    ]
+  },
+  "udp_aggregation_exceptions": {
+    "benign_09e4b9dc44ca40b2ba3ce99f0a7c0fc0": 1,
+    "benign_2139550ccf2b40c0aeff6263b9dc4728": 1,
+    "benign_3bd4635e0d08422eac6ea310f06a62aa": 1,
+    "benign_549bab18e3b54b8997b94fbf41cd7bd8": 1,
+    "benign_9c97c0a82ff14cba818c399d4868c78c": 3,
+    "benign_b762a2025b4546febd2069a42b9f1e6e": 3,
+    "benign_e8123906511146dba3b6049722058edf": 1
+  }
+}
