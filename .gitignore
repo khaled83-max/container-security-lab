@@ -1,6 +1,55 @@
+# Python environments
 .venv/
-data/events_*.jsonl
+venv/
+env/
+
+# Python cache
 __pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Large datasets
+dataset/
+*.parquet
+*.feather
+
+# Generated network captures
+*.pcap
+*.pcapng
+*.cap
+
+# Generated CSV results and logs
+results/
+logs/
+*.log
+
+# ML artifacts and checkpoints
+# Keep model files only if you intentionally want to publish them.
+*.joblib
+*.pkl
+*.pickle
+
+# Jupyter
 .ipynb_checkpoints/
-.env
-*.swp
+
+# Node.js / Next.js
+node_modules/
+.next/
+dist/
+build/
+coverage/
+
+# IDE and operating system
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Temporary and backup files
+*.tmp
+*.bak
+*.old
+*~
