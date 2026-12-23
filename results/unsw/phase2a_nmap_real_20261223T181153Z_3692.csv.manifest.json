@@ -1,0 +1,37 @@
+{
+  "interface": "br-cde846bb1ba8",
+  "docker_network": "vulnlab_labnet",
+  "output": "results/unsw/phase2a_nmap_real_20261223T181153Z_3692.csv",
+  "ip_family": "ipv4",
+  "include_cidr": [
+    "172.18.0.0/16"
+  ],
+  "exclude_multicast": true,
+  "flow_timeout": 30.0,
+  "cleanup_interval": 5.0,
+  "run_id": "phase2a_nmap_real_20261223T181153Z_3692",
+  "collector_version": "V3",
+  "schema_version": "3.2",
+  "capture_filter": "tcp or udp",
+  "capture_start": "2026-12-23T18:11:54.554208+00:00",
+  "capture_end": "2026-12-23T18:13:06.076665+00:00",
+  "counters": {
+    "packets": 2008,
+    "accepted": 2008,
+    "excluded": 0,
+    "flows": 1010
+  },
+  "packets_received": 2008,
+  "packets_accepted": 2008,
+  "packets_filtered": 0,
+  "packet_decode_errors": 0,
+  "kernel_capture_drops": 812,
+  "capture_statistics_available": true,
+  "orphan_response_flows": 4,
+  "incomplete_tcp_flows": 4,
+  "flows_expired": 284,
+  "flows_shutdown_flushed": 726,
+  "flows_exported": 1010,
+  "packets_exported": 2008,
+  "packet_accounting_reconciled": true
+}

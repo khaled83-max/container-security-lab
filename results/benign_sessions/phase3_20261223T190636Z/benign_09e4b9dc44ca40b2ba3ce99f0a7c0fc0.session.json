@@ -1,0 +1,37 @@
+{
+  "session_id": "benign_09e4b9dc44ca40b2ba3ce99f0a7c0fc0",
+  "label": "benign",
+  "profile": "mixed",
+  "split": "train",
+  "seed": 20261226,
+  "workers": 8,
+  "network": "vulnlab_labnet",
+  "expected_flows": 500,
+  "expected_transactions": 654,
+  "expected_by_type": {
+    "dns": 125,
+    "refused": 63,
+    "http_200": 341,
+    "http_404": 63,
+    "one_way": 62
+  },
+  "client_ip": "172.18.0.8",
+  "web_ip": "172.18.0.2",
+  "dns_ip": "172.18.0.7",
+  "status": "review",
+  "exported_flows": 499,
+  "review_reasons": [
+    "exported_flows: expected 500, got 499"
+  ],
+  "capture_csv": "benign_09e4b9dc44ca40b2ba3ce99f0a7c0fc0.csv",
+  "start": "2026-12-23T19:08:06.547352+00:00",
+  "end": "2026-12-23T19:08:31.485948+00:00",
+  "observed": {
+    "dns": 125,
+    "refused": 63,
+    "http_connections": 250,
+    "http_200": 341,
+    "http_404": 63,
+    "one_way": 62
+  }
+}
