@@ -1,0 +1,6 @@
+{
+  "benign_soak.csv": "benign_soak",
+  "slow_connect.csv": "attack_slow_connect",
+  "udp_scan.csv": "attack_udp_scan",
+  "http_enum.csv": "attack_http_enum"
+}

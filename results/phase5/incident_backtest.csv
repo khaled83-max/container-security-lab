@@ -1,0 +1,10 @@
+dataset,sessions,flows,raw_alerts,attack_alerts,benign_alerts,incidents,false_incidents,attack_sources,detected_sources,late_alerts,peak_window,peak_ports,alerts_to_incident,flow_to_incident,time_to_incident_sec,trigger_rule,incident_recall,reduction
+P3 validation,6,3000,30,0,30,0,0,0,0,0,7,3,,,,,,1.0
+P3 test,6,3000,25,0,25,0,0,0,0,0,7,3,,,,,,1.0
+P3 stress,3,600,1,0,1,0,0,0,0,0,1,1,,,,,,1.0
+P3 nmap_fast_1_100,1,100,100,100,0,1,0,1,1,0,4,4,4.0,4.0,0.000562,port_sweep,1.0,0.99
+P3 nmap_slow_1_100,1,100,100,100,0,1,0,1,1,0,4,4,4.0,4.0,0.450687,port_sweep,1.0,0.99
+P3 nmap_with_benign_bg,1,300,100,100,0,1,0,1,1,0,4,4,4.0,4.0,7.3e-05,port_sweep,1.0,0.99
+P4 client.csv,1,120,1,0,1,0,0,0,0,0,1,1,,,,,,1.0
+P4 connect.csv,1,100,93,93,0,1,0,1,1,0,4,4,4.0,4.0,0.001357,port_sweep,1.0,0.989247311827957
+P4 mixed.csv,1,200,92,91,1,1,0,1,1,0,4,4,4.0,4.0,0.000757,port_sweep,1.0,0.9891304347826086

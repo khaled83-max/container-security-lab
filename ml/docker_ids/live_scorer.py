@@ -176,6 +176,7 @@ def main(argv=None):
     parser.add_argument("--alerts-out", type=Path, required=True, help="Fresh JSONL path")
     parser.add_argument("--poll-interval", type=float, default=.5)
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--drain-when", type=Path, help="Runner marker: producer has exited; drain to EOF")
     args = parser.parse_args(argv)
     if not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
         parser.error("Poll interval must be finite and positive")
@@ -196,10 +197,12 @@ def main(argv=None):
             previous = signal.signal(signal.SIGINT, interrupt)
             try:
                 while not stop:
+                    # Check before reading to avoid racing the producer's final flush.
+                    draining = args.once or (args.drain_when and args.drain_when.exists())
                     rows = tail.read()
                     if rows:
                         shadow.process(rows)
-                    elif args.once:
+                    elif draining:
                         break
                     else:
                         time.sleep(args.poll_interval)
