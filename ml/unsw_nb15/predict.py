@@ -16,7 +16,7 @@ STATES = {
 }
 
 
-def validate_features(df, feature_names):
+def validate_features(df, feature_names, *, verbose=True):
     features = list(feature_names)
     missing = [name for name in features if name not in df]
     if missing:
@@ -37,10 +37,10 @@ def validate_features(df, feature_names):
         else:
             X[name] = pd.to_numeric(original, errors="coerce").replace([np.inf, -np.inf], np.nan)
         nulls = X[name].isna().sum()
-        if nulls:
+        if nulls and verbose:
             print(f"{name}: coerced={nulls - original.isna().sum()}, missing={nulls} "
                   "(before model imputation)", file=sys.stderr)
-    if not X.isna().any().any():
+    if verbose and not X.isna().any().any():
         print("Model inputs: coerced=0, missing=0", file=sys.stderr)
     return X
 

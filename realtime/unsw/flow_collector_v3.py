@@ -40,7 +40,7 @@ SCHEMA_VERSION = "3.2"  # Legacy Scapy API. The live CLI uses raw_capture.SCHEMA
 CAPTURE_FILTER = "tcp or udp"
 
 FLOW_TIMEOUT = 30
-CLEANUP_INTERVAL = 5
+CLEANUP_INTERVAL = 1
 MAX_TCP_SEQ_RANGES = 4096
 
 
@@ -315,6 +315,7 @@ def create_flow(packet_info):
         "first_flags": packet_info["flags"],
         "reset_stage": None,
         "closed_at": None,
+        "fin_directions": 0,
         "truncated": False,
 
         "spkts": 0,
@@ -962,6 +963,7 @@ def process_packet_info(info, engine=None):
 
         if flags & 0x01:
             flow["fin_packets"] += 1
+            flow["fin_directions"] |= 1 if is_forward else 2
 
         if flags & 0x04:
             flow["rst_packets"] += 1
@@ -1464,6 +1466,8 @@ class FlowEngine:
         self.active = OrderedDict()
         self.history = deque(maxlen=99)
         self.pending = []
+        self.recently_closed = OrderedDict()
+        self.release_through = float("-inf")
         self.order = itertools.count()
         self.buffered = 0
         self.last_stamp = 0.0
@@ -1532,6 +1536,16 @@ class FlowEngine:
 
         if len(self.active) >= self.args.max_active_flows:
             self.finalize(next(iter(self.active)), "flows_evicted")
+        # Only new TCP generations pay for the bounded reuse cache. Never
+        # reopen a CSV row, or count a retransmitted SYN as a new reuse.
+        if self.recently_closed and info["proto"] == "tcp":
+            previous = self.recently_closed.pop(forward, None)
+            if previous is None:
+                previous = self.recently_closed.pop(reverse, None)
+            if (previous and flags & 0x17 == 0x02 and info["seq"] != previous[1]
+                    and stamp - previous[0] < self.args.flow_timeout):
+                self.counters["flows_reused"] += 1
+                self.counters["flows_reused_after_export"] += 1
         # SYN-ACK identifies the responder. Otherwise trust ports only for a
         # known service paired with an unprivileged, non-service port.
         port_hint = False
@@ -1553,6 +1567,13 @@ class FlowEngine:
 
     def finalize(self, key, reason):
         flow = self.active.pop(key)
+        if flow["rst_packets"] or flow["fin_directions"] == 3:
+            if reason == "flows_expired":
+                self.recently_closed[key] = (flow["last_seen"], flow["first_syn_seq"])
+                if len(self.recently_closed) > self.args.max_active_flows:
+                    self.recently_closed.popitem(last=False)
+            # A quiet open connection must not hold a reset for 30 seconds.
+            self.release_through = max(self.release_through, flow["last_seen"])
         self.buffered -= flow["buffered"]
         if reason == "flows_evicted":
             flow["truncated"] = True
@@ -1566,10 +1587,13 @@ class FlowEngine:
             if self.active:
                 oldest = next(iter(self.active))
                 if self.active[oldest]["last_seen"] < self.pending[0][0]:
-                    if len(self.pending) <= self.args.max_active_flows:
+                    if self.pending[0][0] <= self.release_through:
+                        self.counters["history_order_bypasses"] += 1
+                    elif len(self.pending) <= self.args.max_active_flows:
                         break
-                    self.finalize(oldest, "flows_evicted")
-                    continue
+                    else:
+                        self.finalize(oldest, "flows_evicted")
+                        continue
             end, _, reason, row = heapq.heappop(self.pending)
             delay = max(0.0, time.time() - end)
             row.update(timestamp=now_iso(), export_reason=reason, export_delay=delay)
@@ -1585,6 +1609,11 @@ class FlowEngine:
     def cleanup(self, now):
         for key, flow in list(self.active.items()):
             reason = self.expiry(flow, now)
+            # Check the terminal state only on cleanup, leaving SYN reuse
+            # and packet processing independent of the cleanup cadence.
+            if (not reason and (flow["rst_packets"] or flow["fin_directions"] == 3)
+                    and now - flow["last_seen"] >= self.args.tcp_close_grace):
+                reason = "flows_expired"
             if reason:
                 self.finalize(key, reason)
         self.release()
@@ -1732,7 +1761,8 @@ def capture_summary(counters):
 def live_summary(counters):
     return {
         "capture_engine": "af_packet",
-        "history_policy": "export_end_time_100",
+        "history_policy": ("closed_priority_export_100" if counters.get("history_order_bypasses")
+                           else "export_end_time_100"),
         "socket_rcvbuf_requested": counters.get("socket_rcvbuf_requested"),
         "socket_rcvbuf_actual": counters.get("socket_rcvbuf_actual"),
         "bpf_attached": counters.get("bpf_attached", False),
@@ -1741,7 +1771,8 @@ def live_summary(counters):
         "timestamp_source": "SO_TIMESTAMPNS" if counters.get("kernel_timestamps") else "time.time",
         **{name: counters.get(name, 0) for name in (
             "queue_drops", "peak_queue_depth", "flows_evicted", "flows_active_expired",
-            "flows_reused", "payload_truncations", "peak_payload_bytes",
+            "flows_reused", "flows_reused_after_export", "history_order_bypasses",
+            "payload_truncations", "peak_payload_bytes",
             "timestamp_regressions", "export_delay_samples", "rcvbuf_set_errors")},
         **{f"export_delay_p{p}": counters.get(f"export_delay_p{p}") for p in (50, 95, 99)},
     }

@@ -1,0 +1,16 @@
+{
+  "client.csv": {
+    "role": "benign_unseen",
+    "client": "non_python"
+  },
+  "connect.csv": {
+    "role": "attack_pure",
+    "scan": "connect"
+  },
+  "mixed.csv": {
+    "role": "mixed",
+    "attacker_ip": "172.18.0.3",
+    "scan": "connect",
+    "client": "non_python"
+  }
+}
