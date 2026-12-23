@@ -32,3 +32,18 @@
     cmd=%proc.cmdline)
   priority: ERROR
   tags: [container, persistence, T1036]
+- rule: Nmap Network Scan from Container
+  desc: Detect TCP connection attempts initiated by Nmap inside a container
+  condition: >
+    evt.type=connect
+    and container.id != host
+    and proc.name=nmap
+    and fd.typechar=4
+    and fd.l4proto=tcp
+  output: >
+    Nmap TCP connection from container
+    (container=%container.name image=%container.image.repository
+    process=%proc.name command=%proc.cmdline
+    server_ip=%fd.sip server_port=%fd.sport)
+  priority: WARNING
+  tags: [container, network, discovery, T1046]

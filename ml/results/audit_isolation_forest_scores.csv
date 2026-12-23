@@ -1,0 +1,6 @@
+container_id,container_name,timestamp,process_executions,unique_processes,id_count,date_count,ls_count,sleep_count,shell_count,startup_processes,direct_attributions,ancestry_attributions,anomaly_score,prediction,ml_result
+856a8996513f36dc234fbd908b92befab897238bae32af50c0852054ce51551b,normal-nginx-2,2026-12-07 15:05:00+00:00,6,4,0,0,0,0,0,5,3,3,0.07084967543764925,1,Normal
+856a8996513f36dc234fbd908b92befab897238bae32af50c0852054ce51551b,normal-nginx-2,2026-12-07 17:51:00+00:00,1,1,0,0,0,0,0,1,1,0,0.10636454145500285,1,Normal
+856a8996513f36dc234fbd908b92befab897238bae32af50c0852054ce51551b,normal-nginx-2,2026-12-07 18:19:00+00:00,2,2,0,0,0,1,1,0,1,1,0.09866891495598112,1,Normal
+856a8996513f36dc234fbd908b92befab897238bae32af50c0852054ce51551b,normal-nginx-2,2026-12-07 19:53:00+00:00,14,6,3,3,3,3,1,1,1,13,0.04788600796008702,1,Normal
+856a8996513f36dc234fbd908b92befab897238bae32af50c0852054ce51551b,normal-nginx-2,2026-12-07 19:54:00+00:00,150,6,37,37,37,37,1,1,0,150,-0.12367717300933612,-1,Anomaly candidate
