@@ -1,4 +1,4 @@
-"""Projet 13 SOC dashboard. The operator authorizes data roots on the CLI."""
+"""Container Security SOC. The operator authorizes data roots on the CLI."""
 
 import argparse
 import subprocess
@@ -11,7 +11,7 @@ import streamlit as st
 import live_controller as live
 import styles as ui
 import workspace as views
-from reader import epoch, falco_tail, snapshot, trivy_reports, wazuh_tail
+from reader import capture_dir, epoch, falco_tail, snapshot, trivy_reports, wazuh_tail
 
 
 CONTROL_ERRORS = (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired)
@@ -33,6 +33,7 @@ def pick_run(state, pinned):
     runs += sorted((p for p in (live.REPO / "results/real_traffic").glob("*") if p.is_dir()),
                    key=lambda p: p.name.split("_")[-1], reverse=True)
     if pinned:
+        pinned = capture_dir(pinned)
         runs = [pinned] + [p for p in runs if p != pinned]
     last = st.session_state.pop("last_live", None)
     if last and last == state.get("run_id"):
@@ -70,7 +71,8 @@ def controls(state, args):
                          disabled=bool(active or state.get("busy")))
         draining = active and st.session_state.get("draining") == state.get("run_id")
         stop = b.button("Stop Live Scan", key="stop_scan", disabled=not active or draining, width="stretch")
-        sync = st.toggle("Sync live alerts to Wazuh feed", help="Append new ML and non-audit Falco events during capture.")
+        sync = st.toggle("Sync live alerts to Wazuh feed", value=True,
+                         help="Append new ML and non-audit Falco events while the manager and dashboard are running.")
         a, b = st.columns([1.2, 1], vertical_alignment="bottom")
         interval = a.selectbox("Refresh", [2] if active else [None, 5, 15, 60], disabled=active,
                                format_func=lambda s: "Auto 2s" if s == 2 else f"{s}s" if s else "Manual")
@@ -85,7 +87,7 @@ def controls(state, args):
         else:
             fresh = st.toggle("Limit logs to capture window", value=False,
                               help="Restrict Falco and Wazuh by timestamp. Wazuh uses manager ingestion time.")
-        show = st.toggle("Show Wazuh alerts", value=bool(args.wazuh or live.WAZUH.is_file()))
+        show = st.toggle("Show Wazuh alerts", value=True)
         wazuh = data_path("Wazuh alerts.json", args.wazuh or live.WAZUH, live.WAZUH, (".json", ".jsonl"))
         folder = data_path("Trivy reports directory", args.reports_dir, REPORTS)
         issues, findings = [], []
@@ -107,7 +109,9 @@ def controls(state, args):
             if stop:
                 result = live.stop(expected_id=state["run_id"])
                 if sync:
-                    live.forward(state, falco)
+                    online, _ = live.sync_tick(state, falco, True)
+                    if not online:
+                        st.session_state["sync_warning"] = "Manager offline at Stop. Final records remain in the capture."
                 if result["running"]:
                     st.session_state["draining"] = state["run_id"]
                 st.rerun()
@@ -132,7 +136,7 @@ def main():
     parser.add_argument("--falco-log", type=Path, default=live.FALCO)
     parser.add_argument("--reports-dir", type=Path, default=REPORTS)
     args = parser.parse_args()
-    st.set_page_config(page_title="Container Security SOC — Projet 13", layout="wide")
+    st.set_page_config(page_title="Container Security SOC", page_icon=":material/shield:", layout="wide")
     ui.setup()
     try:
         state = live.status()
@@ -142,26 +146,36 @@ def main():
     active = state["running"]
     (run, interval, falco, audit, fresh, sync, wazuh, checks,
      reports, findings, report_issues) = controls(state, args)
+    if message := st.session_state.pop("sync_warning", None):
+        st.warning(message)
+    if st.session_state.get("feed_run") != run:
+        st.session_state["feed_run"] = run
+        for key in ("feed_source", "feed_severity", "incidents_only"):
+            st.session_state.pop(key, None)
 
     @st.fragment(run_every=interval)
     def render():
         try:
-            now = live.status() if active else state
+            now = live.status() if interval else state
         except CONTROL_ERRORS as exc:
             st.warning(f"Unable to refresh scanner status: {exc}")
             return
         sync_note = "Last 20 lines"
-        if active and sync:
-            try:
-                sent = live.forward(state, falco)
+        if now["running"] and (not active or now["run_id"] != state["run_id"]):
+            st.rerun()
+        try:
+            online, sent = live.sync_tick(state, falco, active and sync)
+            if sent is not None:
                 sync_note = f"Feed sync · {sent} appended this refresh"
-            except CONTROL_ERRORS as exc:
-                st.warning(f"Feed sync: {exc}")
+        except CONTROL_ERRORS as exc:
+            online = None
+            st.warning(f"Feed sync: {exc}")
         if active and (not now["running"] or now["run_id"] != state["run_id"]):
             st.rerun()
 
         capture = snapshot(run, include_raw=True) if run else (None, {}, [], 0, [], ["No capture selected"])
         manifest = capture[1]
+        listening = live.capturing(now, manifest)
         issues = [*report_issues, *capture[-1]]
         since = until = None
         scope = "all log times"
@@ -185,20 +199,39 @@ def main():
         logs = runtime, manager, fs, ws
         mode = f"REPLAY MODE • {run_name(run)}"
         if active:
-            phase = "DRAINING" if st.session_state.get("draining") == now["run_id"] else "LIVE CAPTURE"
+            phase = "LIVE CAPTURE" if listening else "STARTING"
+            if st.session_state.get("draining") == now["run_id"]:
+                phase = "DRAINING"
             mode = f"{phase} • {timedelta(seconds=now['elapsed'])} • PID {now['pid']}"
         ready = active or checks.get("ready")
         def log_status(name, stats):
+            if name == "Wazuh" and not online:
+                return name, "manager offline or unverified", "amber"
             if not stats["available"]:
                 return name, "unavailable", "amber"
             return name, views.last_seen(stats), "amber" if active and stats["last"] < now["started"] else "green"
         ui.header(mode, active, [
-            ("ML Scanner", "running" if active else "ready" if ready else "check setup",
+            ("ML Scanner", "capturing" if listening else "starting" if active else "ready" if ready else "check setup",
              "green" if ready else "amber"),
             log_status("Falco", fs),
             log_status("Wazuh", ws) if wazuh else ("Wazuh", "off", "gray"),
             ("Trivy", f"{len(reports)} reports", "green" if reports else "amber"),
         ])
+        if active:
+            if phase == "STARTING":
+                st.warning("Waiting for capture on the Docker bridge. Activity before LIVE CAPTURE is not recorded.")
+            if not sync:
+                st.warning("Wazuh feed sync is off. Only independently collected SIEM alerts will appear.")
+            elif online:
+                st.caption(f"{run_name(run)} · {sync_note}")
+        if online is False and ((active and sync) or wazuh):
+            st.warning("Local Wazuh manager unavailable or starting. Sync paused. "
+                       "Start it with `docker compose -f integrations/wazuh/docker-compose.yml up -d wazuh-manager`.")
+        elif wazuh and not ws["available"]:
+            st.warning("Wazuh alerts.json missing or unreadable. Check the configured path and operator read ACL.")
+        if not active and manifest.get("capture_end") and capture[0] == 0:
+            st.info(f"No flows in {run_name(run)} ({manifest.get('capture_start')} to {manifest['capture_end']}). "
+                    "Select a different capture to see its ML detections. Runtime logs have a separate time scope.")
         overview, network, siem, baseline, diagnostics = st.tabs(views.TABS, key="soc_workspace")
         with overview:
             views.overview(capture, logs, reports, scope, since if active else None)

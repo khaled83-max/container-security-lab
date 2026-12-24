@@ -10,7 +10,17 @@ services:
       - /bin/sh
       - -ec
       - |
-        cp -an /var/ossec/data_tmp/permanent/var/ossec/logs/. /var/ossec/logs/
+        # Stock init removes data_tmp after the first boot.
+        if [ -d /var/ossec/data_tmp/permanent/var/ossec/logs ]; then
+          # Copying the alerts directory metadata erases the host's reader ACL.
+          for item in /var/ossec/data_tmp/permanent/var/ossec/logs/*; do
+            if [ "$${item##*/}" != alerts ]; then
+              cp -an "$$item" /var/ossec/logs/
+            fi
+          done
+          chown root:wazuh /var/ossec/logs
+          chmod 0770 /var/ossec/logs
+        fi
         chown wazuh:wazuh /var/ossec/logs/alerts
         chmod 0750 /var/ossec/logs/alerts
         touch /etc/services.d/filebeat/down

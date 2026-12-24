@@ -174,6 +174,39 @@ def _readable(path):
     return path.is_file() and os.access(path, os.R_OK)
 
 
+def manager_ready():
+    """A readable alerts file can outlive both Wazuh daemons."""
+    try:
+        result = subprocess.run(
+            ["docker", "compose", "-f", str(REPO / "integrations/wazuh/docker-compose.yml"),
+             "top", "wazuh-manager"], stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    commands = result.stdout.split()
+    return result.returncode == 0 and all(f"/var/ossec/bin/wazuh-{name}" in commands
+                                          for name in ("analysisd", "logcollector"))
+
+
+def sync_tick(state, falco, enabled):
+    """Don't advance cursors while the future-events-only collector is offline."""
+    ready = manager_ready()
+    return ready, forward(state, falco) if ready and enabled else None
+
+
+def capturing(state, manifest):
+    if not state.get("running") or manifest.get("capture_end"):
+        return False
+    if "Capturing on " in state.get("log", ""):
+        return True
+    # The confirmation may have scrolled out of the 20-line status tail.
+    try:
+        with paths(state["run_id"])[2].open("rb") as stream:
+            return b"Capturing on " in stream.read(32768)
+    except OSError:
+        return False
+
+
 def preflight(network=NETWORK, cidr=CIDR, falco=FALCO, wazuh=WAZUH):
     validate(network, cidr)
     direct = _direct()

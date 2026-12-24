@@ -6,7 +6,6 @@ import math
 import re
 from collections import Counter, deque
 from datetime import datetime, timezone
-from heapq import nlargest
 from pathlib import Path
 
 
@@ -68,7 +67,16 @@ def priority(event):
     return "Review"
 
 
+def capture_dir(path):
+    """Accept both a dashboard run folder and its collector output folder."""
+    path = Path(path).resolve()
+    if (path / "capture").is_dir() and not (path / "flows.csv").exists():
+        return path / "capture"
+    return path
+
+
 def snapshot(run: Path, limit=1000, include_raw=False):
+    run = capture_dir(run)
     warnings = []
     flows = flow_count(run / "flows.csv", warnings)
     try:
@@ -133,6 +141,11 @@ AUDIT = ("Audit Container Process Exec", "Audit Container Network Connect")
 
 def epoch(value):
     try:
+        if isinstance(value, (float, int)) or (isinstance(value, str) and re.fullmatch(r"\d+(\.\d+)?", value)):
+            ts = float(value)
+            if ts >= 1e12:
+                ts /= 1000
+            return ts if 0 < ts < 253402300800 else 0
         dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
         return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
     except (AttributeError, ValueError, TypeError, OverflowError):
@@ -193,19 +206,23 @@ def level_name(level):
             "Review" if level >= 5 else "Low" if level >= 3 else "Info")
 
 
-def combined(events, alerts, falco, wazuh, since=None, limit=150, source="All", severity="All"):
+def combined(events, alerts, falco, wazuh, since=None, limit=150, source="All", severity="All",
+             incidents_only=False):
     names = attribution(events)
     priorities = {"emergency": "Critical", "alert": "Critical", "critical": "Critical",
                   "error": "High", "warning": "Review", "notice": "Low"}
 
     def items():
         for e in events:
-            yield (e.get("last_flow_end") or e.get("opened_at_utc"), "ML IDS", priority(e),
+            yield (epoch(e.get("last_flow_end")) or epoch(e.get("opened_at_utc"))
+                   or epoch(e.get("first_flow_end")), "ML IDS", priority(e),
                    nested(e, "src_container.container_name"), e.get("trigger_rule"),
                    f"{e.get('status')} · {e.get('src_ip')} · {e.get('unique_dst_ports', '—')} ports", e)
+        if incidents_only:
+            return
         for a in alerts:
             score = a.get("anomaly_score")
-            yield (a.get("detected_at_utc") or a.get("flow_end"), "ML IDS",
+            yield (epoch(a.get("detected_at_utc")) or epoch(a.get("flow_end")), "ML IDS",
                    "Review" if (score or 0) >= 100 else "Low", names.get(a.get("src_ip")),
                    "Flow anomaly", f"{a.get('src_ip')} → {a.get('dst_ip')}:{a.get('dsport')} · "
                    + (f"score {score:.4g}" if score is not None else "score unavailable"), a)
@@ -220,12 +237,29 @@ def combined(events, alerts, falco, wazuh, since=None, limit=150, source="All", 
         for t, src, sev, container, rule, summary, row in items():
             if source not in ("All", src) or severity not in ("All", sev):
                 continue
-            ts = epoch(t)
-            if ts and (since is None or ts >= since):
-                yield dict(Time=datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f"),
+            ts = t if src == "ML IDS" else epoch(t)
+            # ML input already belongs to this capture. Never discard its incident
+            # because a collector timestamp is missing or differs from host time.
+            if src == "ML IDS" or (ts and (since is None or ts >= since)):
+                yield dict(Time=datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f") if ts else "",
                            Source=src, Severity=sev, Container=container, Rule=rule, Summary=summary,
                            raw=row.get("_raw", row))
-    return nlargest(limit, filtered(), key=lambda r: r["Time"])
+    rows = sorted(filtered(), key=lambda r: r["Time"], reverse=True)
+    if len(rows) <= limit:
+        return rows
+    # Keep one of each available kind, then incidents, then newest remaining
+    # matches. The final ordering is still chronological, including ties.
+    first = {}
+    incidents = []
+    for index, row in enumerate(rows):
+        kind = row["Source"]
+        if kind == "ML IDS" and row["Rule"] != "Flow anomaly":
+            kind = "incident"
+            incidents.append(index)
+        first.setdefault(kind, index)
+    priority_indices = [*incidents[:1], *first.values(), *incidents, *range(limit)]
+    chosen = list(dict.fromkeys(priority_indices))[:limit]
+    return [rows[i] for i in sorted(chosen)]
 
 
 def wazuh_tail(path, warnings, source=None, minimum=0, *, since=None, until=None, stats=None,
@@ -249,6 +283,8 @@ def wazuh_tail(path, warnings, source=None, minimum=0, *, since=None, until=None
             event = dict(timestamp=row.get("timestamp"), source=kind, level=level,
                          rule=str(rule.get("id")), container=container,
                          description=rule.get("description"), location=row.get("location"))
+            if nested(data, "verification_replay"):
+                event["description"] = f"[REPLAY] {event['description']}"
             if search and search.casefold() not in " ".join(map(str, event.values())).casefold():
                 continue
             if stats is not None:

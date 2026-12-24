@@ -66,7 +66,7 @@ def overview(snapshot, logs, reports, scope, since):
         ("Kernel drops", compact(drops), "Capture loss" if drops else "No loss" if drops == 0 else "Pending stats",
          "red" if drops else "green" if drops == 0 else "gray"),
     ])
-    ui.section("Projet 13 · Threat coverage", f"ML: selected capture  /  Runtime: {scope}")
+    ui.section("Threat Coverage", f"ML: selected capture  /  Runtime: {scope}")
     sweeps = sum(e.get("trigger_rule") == "port_sweep" for e in events)
     def runtime_card(name, key):
         direct = compact(fs[key]) if fs["available"] else "—"
@@ -84,11 +84,14 @@ def overview(snapshot, logs, reports, scope, since):
                "SIEM records can mirror direct detections.")
     ui.section("Real-time unified alerts", "Newest first · UTC")
     a, b, c = st.columns([1, 1, 2])
-    source = a.selectbox("Feed source", ["All", "ML IDS", "Falco", "Wazuh"])
-    severity = b.selectbox("Feed severity", ["All", *ui.LEVELS])
-    rows = combined(events, recent, falco, manager, since, source=source, severity=severity)
-    c.caption(f"{len(rows)} shown · up to 150 matches from recent records. "
-              "ML flows use incident attribution when the source IP maps to one container.")
+    source = a.selectbox("Feed source", ["All", "ML IDS", "Falco", "Wazuh"], key="feed_source")
+    severity = b.selectbox("Feed severity", ["All", *ui.LEVELS], key="feed_severity")
+    only = c.toggle("ML incidents only", key="incidents_only", disabled=source not in ("All", "ML IDS"))
+    rows = combined(events, recent, falco, manager, since, source=source, severity=severity,
+                    incidents_only=only and source in ("All", "ML IDS"))
+    c.caption(f"{len(rows)} shown · up to 150, reserving space for incidents and each matching source.")
+    if events:
+        st.caption(f"Selected capture · {len(events)} ML incidents · See Network ML IDS for all incidents.")
     if rows:
         ui.feed(rows)
         with st.expander("Inspect a source record"):

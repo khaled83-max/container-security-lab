@@ -43,8 +43,10 @@ def setup():
     .soc-head,.soc-line {justify-content:space-between}
     .soc-head {gap:14px}
     .soc-title {gap:13px}
-    .soc-mark {height:44px;width:44px;border:1px solid #225074;border-radius:12px;
-      display:grid;place-items:center;background:#0d263c;color:#38BDF8}
+    .soc-head .soc-title {flex-wrap:nowrap;min-width:0}
+    .soc-mark {flex:none;width:40px;height:40px;border-radius:11px;
+      box-shadow:0 0 16px #38bdf81a}
+    .soc-mark svg {display:block;width:100%;height:100%}
     .soc-head h1 {padding:0;font-size:clamp(21px,2vw,29px);line-height:1.2;letter-spacing:-.035em}
     .soc-sub {font-size:13px;color:var(--soc-muted);margin-top:5px;line-height:1.4}
     .soc-badges {margin-left:auto;justify-content:flex-end}
@@ -89,8 +91,8 @@ def setup():
       .soc-grid:not(.soc-kpis){grid-template-columns:repeat(2,minmax(0,1fr))}
       .stMainBlockContainer{padding-left:1.3rem;padding-right:1.3rem}}
     @media(max-width:760px){.soc-grid,.soc-grid:not(.soc-kpis){grid-template-columns:repeat(2,minmax(0,1fr))}
-      .soc-mark{display:none}.soc-badges{justify-content:flex-start;margin-left:0}
-      .soc-card{padding:12px}.soc-head h1{font-size:21px}.soc-title{gap:0}}
+      .soc-mark{width:36px;height:36px}.soc-badges{justify-content:flex-start;margin-left:0}
+      .soc-card{padding:12px}.soc-head h1{font-size:21px}.soc-title{gap:10px}}
     </style>""")
 
 
@@ -104,11 +106,17 @@ def header(mode, active, engines):
         f'<span class="soc-engine" style="--t:{COLORS[tone]}"><i class="soc-dot"></i>'
         f'{text(name)} <small>{text(detail)}</small></span>' for name, detail, tone in engines)
     st.html(f"""<div class="soc-head">
-      <div class="soc-title"><div class="soc-mark">
-        <svg width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round">
-          <path d="M14 2 24 6v8c0 6-6 10-10 12C10 24 4 20 4 14V6Z"/>
-          <path d="M7 14h4l2-5 3 10 2-5h3"/></svg></div>
-        <div><h1>Container Security SOC — Projet 13</h1>
+      <div class="soc-title"><div class="soc-mark" aria-hidden="true">
+        <svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40"
+             fill="none" stroke="#38BDF8" stroke-linecap="round" stroke-linejoin="round">
+          <rect x=".5" y=".5" width="39" height="39" rx="10" fill="#0F172A" stroke-opacity=".4"/>
+          <path d="M20 5.5 32 10v9c0 7-5.4 12.4-12 15.5C13.4 31.4 8 26 8 19v-9Z"
+                fill="#1E293B" stroke-width="1.8"/>
+          <path d="M20 12.5 26.5 16v7L20 26.5 13.5 23v-7Z" fill="#0C4A6E" stroke-width="1.5"/>
+          <path d="M13.5 16 20 19.5 26.5 16M20 19.5v7" stroke="#BAE6FD" stroke-width="1.5"/>
+          <circle cx="20" cy="19.5" r="1.7" fill="#F3F4F6" stroke="none"/>
+        </svg></div>
+        <div><h1>Container Security SOC</h1>
         <div class="soc-sub">Docker Network ML IDS &nbsp;•&nbsp; Falco Runtime &nbsp;•&nbsp; Wazuh SIEM &nbsp;•&nbsp; Trivy Baseline</div></div>
       </div><div class="soc-badges">{pill(mode, "green" if active else "cyan", True)}
       {pill("docker_lof v1 • q99", "gray")}</div></div><div class="soc-engines">{strip}</div>""")

@@ -3,7 +3,9 @@ import tempfile
 import unittest
 import os
 import signal
+import subprocess
 import tomllib
+import xml.etree.ElementTree as ET
 from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
@@ -38,6 +40,8 @@ class DashboardTests(unittest.TestCase):
         stack.enter_context(patch.object(live, "_child", None))
         self.probe = stack.enter_context(patch.object(live, "_probe", return_value=True))
         self.direct = stack.enter_context(patch.object(live, "_direct", return_value=True))
+        self.real_ready = live.manager_ready
+        self.manager = stack.enter_context(patch.object(live, "manager_ready", return_value=True))
 
     def write(self, name, text):
         (self.run_dir / name).write_text(text, encoding="utf-8")
@@ -201,6 +205,94 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(live.forward(state, live.FALCO), 1)
         self.assertEqual(len((live.FEED / "alerts.jsonl").read_text().splitlines()), 3)
 
+    def test_offline_manager_does_not_consume_offsets(self):
+        run, _, _ = live.paths(RUN_ID)
+        run.mkdir(parents=True)
+        state = dict(run_id=RUN_ID, started=epoch("2026-12-24T12:30:00Z"))
+        (run / "alerts.jsonl").write_text('{"anomaly_score":3}\n')
+        live.WAZUH.touch()  # A stale readable output is not a running service.
+        self.lines("falco.jsonl", EVENT)
+        self.manager.return_value = False
+        self.assertEqual(live.sync_tick(state, live.FALCO, True), (False, None))
+        self.assertFalse((live.RUNTIME / "forwarder_offsets.json").exists())
+        self.manager.return_value = True
+        self.assertEqual(live.sync_tick(state, live.FALCO, False), (True, None))
+        self.assertEqual(live.sync_tick(state, live.FALCO, True), (True, 2))
+        self.assertEqual(live.sync_tick(state, live.FALCO, True), (True, 0))
+        with patch.object(live.subprocess, "run") as probe:
+            probe.return_value.returncode = 0
+            probe.return_value.stdout = "/var/ossec/bin/wazuh-analysisd\n"
+            self.assertFalse(self.real_ready())
+            probe.return_value.stdout += "/var/ossec/bin/wazuh-logcollector\n"
+            self.assertTrue(self.real_ready())
+            probe.side_effect = subprocess.TimeoutExpired("docker", 3)
+            self.assertFalse(self.real_ready())
+
+    def test_empty_replay_and_stopped_manager_are_explicit(self):
+        run, _, _ = live.paths(RUN_ID)
+        run.mkdir(parents=True)
+        (run / "flows.csv").write_text("flow_end,src_ip\n")
+        (run / "flows.csv.manifest.json").write_text(json.dumps({"capture_end": EVENT["time"]}))
+        (run / "alerts.jsonl").touch()
+        (run / "incidents.jsonl").touch()
+        self.lines("manager.json", {"timestamp": EVENT["time"], "rule": {"id": "100110", "level": 10,
+                   "description": "Sweep"}, "data": {"verification_replay": RUN_ID}})
+        self.manager.return_value = False
+        with patch("sys.argv", ["app.py", "--run-dir", str(run.parent), "--wazuh", str(live.WAZUH)]):
+            app = AppTest.from_file(str(Path(__file__).with_name("app.py")), default_timeout=20).run()
+            self.assertFalse(app.exception)
+            self.assertTrue(any("No flows in" in w.value for w in app.info))
+            self.assertTrue(any("manager unavailable" in w.value for w in app.warning))
+            self.assertTrue(any("[REPLAY] Sweep" in w.proto.body for w in app.get("html")))
+
+    def test_manager_seed_preserves_alerts_on_boot_and_restart(self):
+        # Exercise just the entrypoint's copy block against an unprivileged fixture.
+        base = (live.REPO / "integrations/wazuh/docker-compose.yml").read_text()
+        template = "/var/ossec/data_tmp/permanent/var/ossec/logs"
+        seed = base[base.index("if [ -d " + template):base.index("chown wazuh:wazuh")]
+        seed = "\n".join(s for s in seed.splitlines() if not s.strip().startswith(("chown ", "chmod ")))
+        src, dst = self.run_dir / "seed", self.run_dir / "logs"
+        (dst / "alerts").mkdir(parents=True, mode=0o700)
+        seed = seed.replace(template, str(src)).replace("/var/ossec/logs", str(dst)).replace("$$", "$")
+        for first in (True, False):
+            if first:
+                (src / "alerts").mkdir(parents=True)
+                (src / "alerts" / "fixture").touch()
+                (src / "archives").mkdir()
+            else:
+                src.rename(self.run_dir / "removed")
+            subprocess.run(["/bin/sh", "-ec", seed], check=True)
+            self.assertTrue((dst / "archives").is_dir())
+            self.assertEqual(list((dst / "alerts").iterdir()), [])
+
+    def test_capture_readiness_and_parent_path(self):
+        run, _, log = live.paths(RUN_ID)
+        run.mkdir(parents=True)
+        state = dict(running=True, run_id=RUN_ID, log="Starting")
+        self.assertFalse(live.capturing(state, {}))
+        log.write_text("Capturing on br-example. Press CTRL+C to stop.\n" + "status\n" * 40)
+        self.assertTrue(live.capturing(state, {}))
+        self.assertFalse(live.capturing(state, {"capture_end": EVENT["time"]}))
+        (run / "alerts.jsonl").write_text('{"src_ip":"a","flow_end":"2026-12-24T12:30:01Z"}\n')
+        self.assertEqual(snapshot(run.parent)[3], 1)
+        self.assertEqual(snapshot(run.parent), snapshot(run))
+
+    def test_feed_retains_incidents_under_heavy_runtime_volume(self):
+        start = epoch(EVENT["time"])
+        incident = dict(incident_id="i", trigger_rule="port_sweep", status="closed",
+                        last_flow_end="invalid", opened_at_utc="2026-12-24T13:30:00+0100")
+        alert = dict(flow_end=int(start * 1000), detected_at_utc="bad")
+        falco = [{"time": start + i, "container": "a", "priority": "Warning", "rule": "Shell",
+                  "cmdline": "sh"} for i in range(1, 201)]
+        manager = [dict(timestamp=start + 1, level=10, rule="100110", description="test", container="a")]
+        rows = combined([incident], [alert], falco, manager, since=start)
+        self.assertEqual(len(rows), 150)
+        self.assertEqual([r["Time"] for r in rows], sorted((r["Time"] for r in rows), reverse=True))
+        self.assertEqual(set(r["Rule"] for r in rows), {"Shell", "100110 · L10", "Flow anomaly", "port_sweep"})
+        self.assertEqual(rows[-1]["Time"], "2026-12-24 12:30:00.000000")
+        self.assertEqual(len(combined([incident], [alert], falco, manager, incidents_only=True)), 1)
+        self.assertEqual(len(combined([{}], [], [], [], since=start)), 1)
+
     def test_live_view(self):
         run, _, _ = live.paths(RUN_ID)
         run.mkdir(parents=True)
@@ -213,7 +305,7 @@ class DashboardTests(unittest.TestCase):
         (self.run_dir / "reports").mkdir()
         self.lines("reports/demo.json", {"ArtifactName": "demo", "Results": []})
         state = dict(running=True, started=epoch("2026-12-24T12:30:00Z"), pid=55,
-                     elapsed=10, run_id=RUN_ID, run_dir=run, log="running")
+                     elapsed=10, run_id=RUN_ID, run_dir=run, log="Capturing on br-demo.")
         with patch.object(live, "status", return_value=state), \
                 patch("sys.argv", ["app.py", "--reports-dir", str(self.run_dir / "reports")]):
             app = AppTest.from_file(str(Path(__file__).with_name("app.py")), default_timeout=20).run()
@@ -221,12 +313,22 @@ class DashboardTests(unittest.TestCase):
             buttons = {b.label: b.disabled for b in app.button}
             self.assertTrue(buttons["Start Live Scan"])
             self.assertFalse(buttons["Stop Live Scan"])
+            self.assertTrue(next(t.value for t in app.toggle if t.label.startswith("Sync live")))
+            self.assertEqual(json.loads((live.FEED / "falco_events.jsonl").read_text()), EVENT)
             self.assertEqual([tab.label for tab in app.tabs], [
                 "SOC Overview & Live Feed", "Network ML IDS & Incidents", "Falco & Wazuh SIEM",
                 "Trivy Vulnerability Baseline", "Pipeline Diagnostics & Logs"])
             html = "\n".join(el.proto.body for el in app.get("html"))
             self.assertIn("LIVE CAPTURE", html)
-            self.assertIn("Container Security SOC — Projet 13", html)
+            self.assertIn("<h1>Container Security SOC</h1>", html)
+            self.assertIn("Threat Coverage", html)
+            self.assertNotIn("&lt;svg", html)
+            start = html.index("<svg ")
+            badge = ET.fromstring(html[start:html.index("</svg>", start) + 6])
+            self.assertEqual(badge.get("viewBox"), "0 0 40 40")
+            self.assertEqual(badge.get("stroke"), "#38BDF8")
+            self.assertGreaterEqual(len(badge.findall("{*}path")), 3)
+            self.assertIsNotNone(badge.find("{*}circle"))
             feed = next(el.proto.body for el in app.get("html") if "soc-scroll" in el.proto.body)
             for token in ("ML IDS", "burst", "Flow anomaly", "FALCO", "Shell", "WAZUH", "100212"):
                 self.assertIn(token, feed)
@@ -256,8 +358,11 @@ class DashboardTests(unittest.TestCase):
             start.side_effect = begin
             stop.side_effect = end
             app = AppTest.from_file(str(Path(__file__).with_name("app.py")), default_timeout=20).run()
+            next(w for w in app.selectbox if w.label == "Feed source").select("Falco").run()
             next(b for b in app.button if b.label == "Start Live Scan").click().run()
             self.assertFalse(app.exception)
+            self.assertTrue(any("Waiting for capture" in w.value for w in app.warning))
+            self.assertEqual(next(w.value for w in app.selectbox if w.label == "Feed source"), "All")
             start.assert_called_once_with(live.NETWORK, live.CIDR)
             next(b for b in app.button if b.label == "Stop Live Scan").click().run()
             self.assertFalse(app.exception)

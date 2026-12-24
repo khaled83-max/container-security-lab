@@ -34,10 +34,12 @@ cd ~/container-sec
    `vulnlab_labnet`, `172.18.0.0/16` and the preflight indicators. Missing
    Falco or Wazuh logs do not prevent ML capture. To authorize a saved Falco
    log outside `/var/log/falco/`, append `--falco-log /absolute/path.jsonl`.
-2. Optionally enable **Sync live ML + Falco alerts to Wazuh feed** if the
-   manager is already collecting those feeds. Avoid simultaneous direct
-   Falco ingestion or manual replay of the same records.
-3. Click **Start Live Scan**. Leave **Since scan started** enabled. Observe
+2. **Sync live alerts to Wazuh feed** defaults on. Start the isolated manager
+   with `docker compose -f integrations/wazuh/docker-compose.yml up -d wazuh-manager`
+   before capture. Sync pauses until both analysisd and logcollector are running.
+   Avoid simultaneous direct Falco ingestion or manual replay of the same records.
+3. Click **Start Live Scan**. Wait for **LIVE CAPTURE** (the bridge is listening).
+   Leave **Since scan started** enabled. Observe
    normal authorized lab traffic for 30 seconds. The active view refreshes
    every two seconds. Check the combined stream, Falco details and runner log.
    Quiet traffic can produce no detections.
@@ -49,8 +51,14 @@ Keep the browser open while forwarding. Each refresh processes up to about
 1 MiB per source, saves byte cursors in `.runtime/forwarder_offsets.json`,
 and leaves unfinished lines for the next tick. Forwarding covers the current
 run from its beginning when enabled. The audit toggle affects display only.
-The dashboard does not start Falco or Wazuh. The manager panel covers all
-runs; the combined stream can limit results to the current scan's time window.
+The dashboard does not start Falco or Wazuh. If the manager is offline at Stop,
+unsent detections stay on disk; the next scan will not replay the previous one.
+The manager panel covers all
+runs by default; use the time controls to restrict both runtime sources.
+ML rows belong to the selected capture only. The newest-first feed reserves
+space for each matching source and for incidents. Choose **ML incidents only**
+to isolate those records. Both `--run-dir …/live_<UTC>` and its `capture/`
+subdirectory select the same run.
 
 Runtime files are ignored under `dashboard/.runtime/`: `state.json`, locks,
 and `runs/live_<UTC>/{runner.pid,runner.log,capture/}`. Closing a browser
