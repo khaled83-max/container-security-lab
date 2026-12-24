@@ -1,12 +1,24 @@
 import json
 import tempfile
 import unittest
+import os
+import signal
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
 from streamlit.testing.v1 import AppTest
 
-from reader import priority, snapshot, trivy_reports, wazuh_tail
+import live_controller as live
+from reader import combined, epoch, falco_tail, priority, snapshot, trivy_reports, wazuh_tail
+
+
+RUN_ID = "live_20261224T123000000000Z"
+READY = dict.fromkeys(["network", "privilege", "ready", "files", "falco", "wazuh"], True)
+EVENT = dict(time="2026-12-24T12:30:01.123456789Z", rule="Shell", priority="Warning",
+             tags=["container"], output="Shell in web", output_fields={
+                 "container.name": "web", "proc.name": "sh", "proc.cmdline": "sh -c true",
+                 "fd.sip": "192.0.2.2"})
 
 
 class DashboardTests(unittest.TestCase):
@@ -14,6 +26,16 @@ class DashboardTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.run_dir = Path(folder.name)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(live, "RUNTIME", self.run_dir / ".runtime"))
+        stack.enter_context(patch.object(live, "FEED", self.run_dir / "feed"))
+        stack.enter_context(patch.object(live, "FALCO", self.run_dir / "falco.jsonl"))
+        stack.enter_context(patch.object(live, "WAZUH", self.run_dir / "manager.json"))
+        stack.enter_context(patch.object(live, "_external", return_value=None))
+        stack.enter_context(patch.object(live, "_child", None))
+        self.probe = stack.enter_context(patch.object(live, "_probe", return_value=True))
+        self.direct = stack.enter_context(patch.object(live, "_direct", return_value=True))
 
     def write(self, name, text):
         (self.run_dir / name).write_text(text, encoding="utf-8")
@@ -28,6 +50,178 @@ class DashboardTests(unittest.TestCase):
         self.write("alerts.jsonl", "\n")
         self.write("incidents.jsonl", "")
         self.assertEqual(snapshot(self.run_dir)[:5], (0, {}, [], 0, []))
+
+    def test_falco(self):
+        issues = []
+        self.assertEqual(falco_tail(live.FALCO, issues), [])
+        self.assertTrue(issues)
+        self.lines("falco.jsonl", dict(EVENT, time="2026-12-24T12:29:59Z"), EVENT,
+                   dict(EVENT, rule="Audit Container Process Exec"),
+                   dict(EVENT, rule="Audit Container Network Connect"))
+        with live.FALCO.open("a") as stream:
+            stream.write('{"rule":')
+        rows = falco_tail(live.FALCO, issues, since=epoch("2026-12-24T12:30:00Z"))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual([rows[0][k] for k in ("container", "proc", "cmdline", "dest_ip")],
+                         ["web", "sh", "sh -c true", "192.0.2.2"])
+        self.assertEqual(len(falco_tail(live.FALCO, [], True)), 4)
+        self.assertEqual(len(falco_tail(live.FALCO, [])), 2)
+        ordered = combined([], [{"flow_end": "2026-12-24T13:30:02+0100"}], rows, [])
+        self.assertEqual([r["Source"] for r in ordered], ["ML flow", "Falco"])
+
+    def test_preflight(self):
+        self.direct.return_value = False
+        with patch.object(live, "INSTALLED", self.run_dir / "missing"):
+            checks = live.preflight(falco=live.FALCO, wazuh=live.WAZUH)
+            self.assertFalse(checks["privilege"] or checks["falco"] or checks["wazuh"])
+            with self.assertRaisesRegex(RuntimeError, "privilege"):
+                live.start()
+        self.lines("falco.jsonl", EVENT)
+        live.WAZUH.touch()
+        with patch.object(live, "INSTALLED", live.HELPER):
+            self.assertEqual(live.preflight(falco=live.FALCO, wazuh=live.WAZUH), READY)
+            self.probe.return_value = False
+            self.assertFalse(live.preflight()["ready"])
+        self.assertIn("/etc/sudoers.d/container-ids-live", live.sudo_setup())
+
+    def test_paths_and_singleton(self):
+        for value in ("../bad", RUN_ID + "/../x", "/tmp/test"):
+            with self.assertRaises(ValueError):
+                live.paths(value)
+        for network, cidr in (("-x", live.CIDR), ("a;id", live.CIDR), ("lab", "::/0")):
+            with self.assertRaises(ValueError):
+                live.validate(network, cidr)
+        with self.assertRaises(ValueError):
+            live._launch("/tmp", live.NETWORK, live.CIDR, RUN_ID)
+        with live._lock("scanner.lock"), patch.object(live.subprocess, "Popen") as spawn:
+            with self.assertRaisesRegex(RuntimeError, "already"):
+                live.start()
+            spawn.assert_not_called()
+        with patch.object(live, "_external", return_value=456):
+            with self.assertRaisesRegex(RuntimeError, "already"):
+                live.start()
+        (live.RUNTIME / "runs").symlink_to(self.run_dir)
+        with self.assertRaises(ValueError):
+            live.paths(RUN_ID)
+
+    def test_mock_lifecycle(self):
+        def launch(cmd, **kwargs):
+            run_id = cmd[-1]
+            run, pidfile, _ = live.paths(run_id)
+            self.assertEqual(cmd, [str(live.HELPER), "start", str(run), live.NETWORK, live.CIDR, run_id])
+            state = dict(run_id=run_id, pid=123, ticks="42", started=100)
+            live._save(pidfile, state)
+            live._save(live.RUNTIME / "state.json", state)
+            return unittest.mock.Mock(**{"poll.return_value": None})
+
+        with patch.object(live.subprocess, "Popen", side_effect=launch), \
+                patch.object(live, "_matches", return_value=True) as matches:
+            state = live.start()
+            self.assertTrue(state["running"])
+            with self.assertRaises(RuntimeError):
+                live.start()
+            _, pidfile, _ = live.paths(state["run_id"])
+            with patch.object(live.subprocess, "run") as send:
+                def finish(*args, **kwargs):
+                    matches.return_value = False
+                    return unittest.mock.Mock(returncode=0)
+                send.side_effect = finish
+                self.assertFalse(live.stop()["running"])
+                self.assertEqual(send.call_args.args[0], [str(live.HELPER), "stop", str(pidfile)])
+                self.assertFalse(pidfile.exists())
+
+    def test_stop_checks_pid_identity(self):
+        run, pidfile, _ = live.paths(RUN_ID)
+        run.mkdir(parents=True)
+        state = dict(run_id=RUN_ID, pid=123, ticks="42", started=100)
+        live._save(pidfile, state)
+        live._save(live.RUNTIME / "state.json", state)
+        argv = ["python", "-B", str(live.RUNNER), "--run-dir", str(run), "--run-id", RUN_ID]
+        with patch.object(live, "_argv", return_value=argv), patch.object(live, "_ticks") as ticks, \
+                patch.object(os, "pidfd_open", return_value=999), patch.object(os, "close"), \
+                patch.object(signal, "pidfd_send_signal") as send:
+            ticks.return_value = "43"
+            with self.assertRaises(ValueError):
+                live._interrupt(str(pidfile))
+            with self.assertRaises(ValueError):
+                live._interrupt("/tmp/runner.pid")
+            send.assert_not_called()
+            ticks.return_value = "42"
+            live._interrupt(str(pidfile))
+            send.assert_called_once_with(999, signal.SIGINT)
+
+    def test_forward_incremental(self):
+        run, _, _ = live.paths(RUN_ID)
+        run.mkdir(parents=True)
+        state = dict(run_id=RUN_ID, started=epoch("2026-12-24T12:30:00Z"))
+        self.lines("falco.jsonl", dict(EVENT, time="2020-01-01T00:00:00Z"), EVENT,
+                   dict(EVENT, rule="Audit Container Process Exec"))
+        (run / "incidents.jsonl").write_text('{"incident_id":"a"}\n')
+        alerts = run / "alerts.jsonl"
+        alerts.write_text('{"score":1}\n{"score":')
+        self.assertEqual(live.forward(state, live.FALCO), 3)
+        self.assertEqual(live.forward(state, live.FALCO), 0)
+        with alerts.open("a") as stream:
+            stream.write("2}\n")
+        self.assertEqual(live.forward(state, live.FALCO), 1)
+        self.assertEqual(live.forward(state, live.FALCO), 0)
+        self.assertEqual((live.FEED / "alerts.jsonl").read_bytes(), alerts.read_bytes())
+        self.assertEqual(json.loads((live.FEED / "falco_events.jsonl").read_text()), EVENT)
+        self.assertTrue((live.RUNTIME / "forwarder_offsets.json").exists())
+        alerts.write_text('{"score":3}\n')
+        self.assertEqual(live.forward(state, live.FALCO), 1)
+        self.assertEqual(len((live.FEED / "alerts.jsonl").read_text().splitlines()), 3)
+
+    def test_live_view(self):
+        run, _, _ = live.paths(RUN_ID)
+        run.mkdir(parents=True)
+        self.lines("falco.jsonl", EVENT)
+        self.lines("manager.json", {"timestamp": EVENT["time"], "rule": {"id": "100212", "level": 8}})
+        (run / "alerts.jsonl").write_text(json.dumps(dict(flow_end=EVENT["time"], src_ip="a",
+                                                          anomaly_score=42, detection_latency_sec=1)))
+        (run / "incidents.jsonl").write_text(json.dumps(dict(incident_id="i", status="opened",
+            trigger_rule="burst", opened_at_utc=EVENT["time"])))
+        (self.run_dir / "reports").mkdir()
+        self.lines("reports/demo.json", {"ArtifactName": "demo", "Results": []})
+        state = dict(running=True, started=epoch("2026-12-24T12:30:00Z"), pid=55,
+                     elapsed=10, run_id=RUN_ID, run_dir=run, log="running")
+        with patch.object(live, "status", return_value=state), \
+                patch("sys.argv", ["app.py", "--reports-dir", str(self.run_dir / "reports")]):
+            app = AppTest.from_file(str(Path(__file__).with_name("app.py")), default_timeout=20).run()
+            self.assertFalse(app.exception)
+            buttons = {b.label: b.disabled for b in app.button}
+            self.assertTrue(buttons["Start Live Scan"])
+            self.assertFalse(buttons["Stop Live Scan"])
+            frame = next(d.value for d in app.dataframe if "Detection" in d.value.columns)
+            self.assertEqual(set(frame.Source), {"Falco", "ML incident", "ML flow", "Wazuh"})
+            self.assertEqual(app.dataframe[-1].value.iloc[0]["Image"], "demo")
+
+    def test_scan_buttons(self):
+        run, _, _ = live.paths(RUN_ID)
+        run.mkdir(parents=True)
+        idle = dict(running=False)
+        running = dict(running=True, started=100, pid=55, elapsed=3, run_id=RUN_ID, run_dir=run, log="ok")
+        with patch.object(live, "status", return_value=idle) as status, \
+                patch.object(live, "start") as start, patch.object(live, "stop") as stop, \
+                patch("sys.argv", ["app.py", "--run-dir", str(self.run_dir)]):
+            def begin(*args):
+                status.return_value = running
+                return running
+
+            def end(**kwargs):
+                status.return_value = dict(running, running=False)
+                return status.return_value
+
+            start.side_effect = begin
+            stop.side_effect = end
+            app = AppTest.from_file(str(Path(__file__).with_name("app.py")), default_timeout=20).run()
+            next(b for b in app.button if b.label == "Start Live Scan").click().run()
+            self.assertFalse(app.exception)
+            start.assert_called_once_with(live.NETWORK, live.CIDR)
+            next(b for b in app.button if b.label == "Stop Live Scan").click().run()
+            self.assertFalse(app.exception)
+            stop.assert_called_once_with(expected_id=RUN_ID)
+            self.assertEqual(next(w for w in app.selectbox if w.label == "Capture").value, run)
 
     def test_partial_writes_recover(self):
         self.write("flows.csv", "flow_end,src_ip\n1,a\n2,b")

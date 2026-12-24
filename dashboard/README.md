@@ -1,5 +1,66 @@
 # Container IDS dashboard
 
+## Live monitoring on the lab VM
+
+Use a trusted local account and a loopback-only Streamlit server. Anyone who
+can access this dashboard can operate the scanner and see process arguments.
+Keep the checkout and virtual environment private. The operator needs access
+to Docker, the chosen bridge, and readable logs. Start and stop affect only
+the shadow runner. There are no response actions.
+
+**One-time setup for `khaled` on this VM** (skip for root or inherited ambient
+`CAP_NET_RAW`). Review `live_scan_helper.sh` first, then run this single line:
+
+```bash
+sudo install -o root -g root -m 0755 /home/khaled/container-sec/dashboard/live_scan_helper.sh /usr/local/sbin/container-ids-live && echo 'khaled ALL=(root) NOPASSWD: /usr/local/sbin/container-ids-live' | sudo tee /etc/sudoers.d/container-ids-live >/dev/null && sudo chmod 0440 /etc/sudoers.d/container-ids-live && sudo visudo -cf /etc/sudoers.d/container-ids-live
+```
+
+The UI also prints the command for the current account. The installed helper
+expects `~/container-sec`. It drops sudo privileges before loading project
+code and grants the operator's scanner process tree only `CAP_NET_RAW` on
+start. This trusts the operator and their writable checkout with raw socket
+access. Never grant passwordless root to a writable script or Python binary.
+Stop verifies the runner arguments and PID start time, then uses a Linux
+pidfd to send SIGINT as the operator. Reinstall the helper after shell changes.
+
+### 30-second demo
+
+```bash
+cd ~/container-sec
+.venv/bin/streamlit run dashboard/app.py --server.address 127.0.0.1 --server.headless true -- --wazuh integrations/wazuh/runtime/alerts/alerts.json
+```
+
+1. Open http://127.0.0.1:8501 and check **Live monitoring**. Confirm
+   `vulnlab_labnet`, `172.18.0.0/16` and the preflight indicators. Missing
+   Falco or Wazuh logs do not prevent ML capture. To authorize a saved Falco
+   log outside `/var/log/falco/`, append `--falco-log /absolute/path.jsonl`.
+2. Optionally enable **Sync live ML + Falco alerts to Wazuh feed** if the
+   manager is already collecting those feeds. Avoid simultaneous direct
+   Falco ingestion or manual replay of the same records.
+3. Click **Start Live Scan**. Leave **Since scan started** enabled. Observe
+   normal authorized lab traffic for 30 seconds. The active view refreshes
+   every two seconds. Check the combined stream, Falco details and runner log.
+   Quiet traffic can produce no detections.
+4. Click **Stop Live Scan** once and wait for Idle. A draining runner can
+   take longer than the four-second UI wait. Check Capture details for the
+   manifest and use Capture to switch between finished and historical runs.
+
+Keep the browser open while forwarding. Each refresh processes up to about
+1 MiB per source, saves byte cursors in `.runtime/forwarder_offsets.json`,
+and leaves unfinished lines for the next tick. Forwarding covers the current
+run from its beginning when enabled. The audit toggle affects display only.
+The dashboard does not start Falco or Wazuh. The manager panel covers all
+runs; the combined stream can limit results to the current scan's time window.
+
+Runtime files are ignored under `dashboard/.runtime/`: `state.json`, locks,
+and `runs/live_<UTC>/{runner.pid,runner.log,capture/}`. Closing a browser
+does **not** stop the scanner. Reopen the dashboard to stop it. An exclusive
+lock spans the runner lifetime across dashboard sessions. An existing
+visible CLI runner blocks Start; do not launch the frozen CLI separately
+while using the dashboard, since it does not acquire this lock itself.
+
+## Historical captures
+
 Run from the repository root with the existing Streamlit 1.67 environment:
 
 ```sh
