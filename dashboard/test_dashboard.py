@@ -3,6 +3,8 @@ import tempfile
 import unittest
 import os
 import signal
+import tomllib
+from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
@@ -67,7 +69,34 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(len(falco_tail(live.FALCO, [], True)), 4)
         self.assertEqual(len(falco_tail(live.FALCO, [])), 2)
         ordered = combined([], [{"flow_end": "2026-12-24T13:30:02+0100"}], rows, [])
-        self.assertEqual([r["Source"] for r in ordered], ["ML flow", "Falco"])
+        self.assertEqual([r["Source"] for r in ordered], ["ML IDS", "Falco"])
+        self.assertEqual(ordered[0]["Rule"], "Flow anomaly")
+
+    def test_soc_theme(self):
+        config = Path(__file__).resolve().parents[1] / ".streamlit/config.toml"
+        theme = tomllib.loads(config.read_text())["theme"]
+        self.assertEqual(theme["base"], "dark")
+        self.assertEqual([theme[k] for k in ("backgroundColor", "secondaryBackgroundColor",
+                                            "textColor", "primaryColor", "borderColor")],
+                         ["#0B1120", "#111827", "#F3F4F6", "#38BDF8", "#1F2937"])
+
+    def test_log_scope_and_counts(self):
+        self.lines("falco.jsonl", dict(EVENT, rule="Read sensitive file untrusted"),
+                   dict(EVENT, time="2026-12-24T12:30:02Z", rule="Terminal shell"),
+                   dict(EVENT, time="2026-12-24T12:30:05Z", rule="Docker Socket Accessed"))
+        self.lines("manager.json", {"timestamp": EVENT["time"], "rule": {"id": 100212, "level": 8,
+                   "description": "Read /etc/shadow"}}, {"timestamp": EVENT["time"],
+                   "rule": {"id": "100110", "level": 10, "description": "Sweep"}})
+        stats = Counter()
+        rows = falco_tail(live.FALCO, [], limit=1, stats=stats, until=epoch("2026-12-24T12:30:03Z"))
+        self.assertEqual((len(rows), stats["total"], stats["access"]), (1, 2, 1))
+        self.assertEqual(stats["last"], epoch("2026-12-24T12:30:05Z"))
+        counts = Counter()
+        manager = wazuh_tail(live.WAZUH, [], stats=counts)
+        self.assertEqual([counts[k] for k in ("Container ML IDS", "Falco Runtime", "access")], [1, 1, 1])
+        filtered = combined([], [], rows, manager, source="Wazuh", severity="High")
+        self.assertEqual([r["Rule"] for r in filtered], ["100110 · L10"])
+        self.assertEqual(len(wazuh_tail(live.WAZUH, [], search="shadow")), 1)
 
     def test_preflight(self):
         self.direct.return_value = False
@@ -192,9 +221,21 @@ class DashboardTests(unittest.TestCase):
             buttons = {b.label: b.disabled for b in app.button}
             self.assertTrue(buttons["Start Live Scan"])
             self.assertFalse(buttons["Stop Live Scan"])
-            frame = next(d.value for d in app.dataframe if "Detection" in d.value.columns)
-            self.assertEqual(set(frame.Source), {"Falco", "ML incident", "ML flow", "Wazuh"})
+            self.assertEqual([tab.label for tab in app.tabs], [
+                "SOC Overview & Live Feed", "Network ML IDS & Incidents", "Falco & Wazuh SIEM",
+                "Trivy Vulnerability Baseline", "Pipeline Diagnostics & Logs"])
+            html = "\n".join(el.proto.body for el in app.get("html"))
+            self.assertIn("LIVE CAPTURE", html)
+            self.assertIn("Container Security SOC — Projet 13", html)
+            feed = next(el.proto.body for el in app.get("html") if "soc-scroll" in el.proto.body)
+            for token in ("ML IDS", "burst", "Flow anomaly", "FALCO", "Shell", "WAZUH", "100212"):
+                self.assertIn(token, feed)
             self.assertEqual(app.dataframe[-1].value.iloc[0]["Image"], "demo")
+            next(s for s in app.selectbox if s.label == "Feed source").select("Falco").run()
+            self.assertFalse(app.exception)
+            feed = next(el.proto.body for el in app.get("html") if "soc-scroll" in el.proto.body)
+            self.assertNotIn("Flow anomaly", feed)
+            self.assertIn("Shell", feed)
 
     def test_scan_buttons(self):
         run, _, _ = live.paths(RUN_ID)
@@ -276,6 +317,22 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual([r["Excerpt"] for r in rows[1:]], ["markdown", "summary"])
         self.assertEqual(len(issues), 2)
 
+    def test_baseline_inventory_and_filters(self):
+        (self.run_dir / "reports").mkdir()
+        self.lines("reports/x.json", {"ArtifactName": "db", "Results": [{"Vulnerabilities": [
+            {"VulnerabilityID": "CVE-1", "Severity": "CRITICAL", "PkgName": "libx",
+             "InstalledVersion": "1", "FixedVersion": "2", "Title": "Example"},
+            {"VulnerabilityID": "CVE-2", "Severity": "HIGH", "PkgName": "liby"}]}]})
+        with patch("sys.argv", ["app.py", "--run-dir", str(self.run_dir),
+                                "--reports-dir", str(self.run_dir / "reports")]):
+            app = AppTest.from_file(str(Path(__file__).with_name("app.py")), default_timeout=20).run()
+            self.assertFalse(app.exception)
+            next(s for s in app.selectbox if s.label == "CVE severity").select("CRITICAL").run()
+            self.assertFalse(app.exception)
+            frame = next(d.value for d in app.dataframe if "CVE" in d.value.columns)
+            self.assertEqual(frame.CVE.tolist(), ["CVE-1"])
+            self.assertEqual(frame.iloc[0]["Fixed Version"], "2")
+
     def test_unified_panel(self):
         self.lines("alerts.json", {"rule": {"id": "100212", "level": 8}},
                    {"rule": {"id": "100110", "level": 10}})
@@ -304,9 +361,13 @@ class DashboardTests(unittest.TestCase):
         with patch("sys.argv", ["app.py", "--run-dir", str(self.run_dir)]):
             app = AppTest.from_file(str(Path(__file__).with_name("app.py")), default_timeout=20).run()
             self.assertFalse(app.exception)
-            self.assertEqual([m.value for m in app.metric], ["2", "1", "50.00%", "1", "1", "0"])
+            kpis = next(el.proto.body for el in app.get("html") if "soc-kpis" in el.proto.body)
+            self.assertIn('soc-number">2<', kpis)
+            self.assertIn("50.00% alert rate", kpis)
+            self.assertIn("1 open", kpis)
+            self.assertEqual(next(m.value for m in app.metric if m.label == "Kernel drops"), "0")
             self.assertEqual(app.dataframe[0].value.iloc[0]["Container"], "demo")
             self.lines("incidents.jsonl", event, dict(event, status="closed"))
-            app.button[0].click().run()
+            next(b for b in app.button if b.label == "Refresh now").click().run()
             self.assertFalse(app.exception)
-            self.assertEqual(app.metric[4].value, "0")
+            self.assertTrue(any("0 open" in el.proto.body for el in app.get("html")))

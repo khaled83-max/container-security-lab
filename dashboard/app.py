@@ -1,137 +1,108 @@
-"""Streamlit entry point. Paths are chosen by the server operator."""
+"""Projet 13 SOC dashboard. The operator authorizes data roots on the CLI."""
 
 import argparse
-import math
 import subprocess
+from collections import Counter
+from datetime import timedelta
 from pathlib import Path
 
-import pandas as pd
 import streamlit as st
 
 import live_controller as live
-from reader import combined, falco_tail, priority, snapshot, trivy_reports, wazuh_tail
-
-
-def triage(events):
-    for rule, title in (("port_sweep", "Port sweeps"), ("burst", "Bursts")):
-        group = [e for e in events if e.get("trigger_rule") == rule]
-        st.subheader(f"{title} · {len(group)}")
-        if not group:
-            continue
-        rows = []
-        for e in group:
-            source = e.get("src_container") or {}
-            rows.append({
-                "Priority": priority(e), "Status": e["status"],
-                "Container": source.get("container_name"), "Source": e.get("src_ip"),
-                "Alerts": e.get("alert_count"), "Ports": e.get("unique_dst_ports"),
-                "Peak score": e.get("max_anomaly_score"), "Last flow": e.get("last_flow_end"),
-                "Destinations": e.get("dst_ips"), "Sample ports": e.get("sample_dst_ports"),
-                "Incident": e["incident_id"],
-            })
-        st.dataframe(rows, hide_index=True, width="stretch")
-
-    if events:
-        st.subheader("Container attribution")
-        st.dataframe([{"Source": e.get("src_ip"), **(e.get("src_container") or {}),
-                       "Incident": e["incident_id"]} for e in events], hide_index=True)
-        with st.expander("Latest incident records"):
-            st.json(events, expanded=False)
-
-
-def charts(recent):
-    st.subheader("Flow alerts")
-    if not recent:
-        st.caption("Waiting for alerts.")
-        return
-    st.caption(f"Latest {len(recent):,} alerts · UTC · logarithmic score scale for extreme outliers")
-    frame = pd.DataFrame(recent)
-    points = frame.copy()
-    points["UTC"] = pd.to_datetime(points.flow_end, utc=True, errors="coerce", format="mixed")
-    points["log10(1 + score)"] = points.anomaly_score.map(
-        lambda x: math.log10(1 + x) if pd.notna(x) and x >= 0 else None
-    )
-    for column, field, label in zip(st.columns(2), ["log10(1 + score)", "detection_latency_sec"],
-                                    ["Anomaly score", "Detection latency (s)"]):
-        column.markdown(f"**{label}**")
-        valid = points.dropna(subset=["UTC", field])
-        if not valid.empty:
-            column.scatter_chart(valid, x="UTC", y=field, color="src_ip", height=260)
-    st.dataframe(frame.iloc[::-1], hide_index=True, width="stretch")
-
-
-def siem(path, all_rows):
-    st.subheader("Wazuh SIEM")
-    st.caption("Falco Runtime: unauthorized access and suspicious execution · "
-               "Container ML IDS: service scanning and network anomalies")
-    left, right = st.columns(2)
-    source = left.selectbox("Source", ["All", "Container ML IDS", "Falco Runtime", "Wazuh Other"])
-    minimum = right.slider("Minimum Wazuh level", 0, 16, 0)
-    issues = []
-    rows = (all_rows if source == "All" and not minimum else
-            wazuh_tail(path, issues, None if source == "All" else source, minimum))
-    for issue in issues:
-        st.warning(issue)
-    if rows:
-        st.caption("Latest 100 matching manager alerts across all runs · timestamps as recorded")
-        st.dataframe(rows, hide_index=True, width="stretch")
-    else:
-        st.info("No matching Wazuh alerts.")
-
-
-def baseline(folder):
-    st.subheader("Trivy · image vulnerability baseline")
-    st.caption("Saved scan findings by image. Counts include each affected package occurrence.")
-    issues = []
-    reports = trivy_reports(folder, issues)
-    for issue in issues:
-        st.warning(issue)
-    if reports:
-        st.dataframe(pd.DataFrame(reports), hide_index=True, width="stretch")
-    else:
-        st.caption("No baseline reports available.")
+import styles as ui
+import workspace as views
+from reader import epoch, falco_tail, snapshot, trivy_reports, wazuh_tail
 
 
 CONTROL_ERRORS = (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired)
+REPORTS = live.REPO / "data/reports"
+
+
+def run_name(path):
+    if not path:
+        return "No capture"
+    return path.parent.name if path.name == "capture" else path.name
+
+
+def pick_run(state, pinned):
+    if state["running"]:
+        st.session_state["last_live"] = state["run_id"]
+        st.text_input("Active capture", run_name(state["run_dir"]), disabled=True)
+        return state["run_dir"]
+    runs = sorted(live.RUNTIME.glob("runs/live_*/capture"), reverse=True)
+    runs += sorted((p for p in (live.REPO / "results/real_traffic").glob("*") if p.is_dir()),
+                   key=lambda p: p.name.split("_")[-1], reverse=True)
+    if pinned:
+        runs = [pinned] + [p for p in runs if p != pinned]
+    last = st.session_state.pop("last_live", None)
+    if last and last == state.get("run_id"):
+        if state["run_dir"] not in runs:
+            runs.insert(0, state["run_dir"])
+        st.session_state["capture"] = state["run_dir"]
+    return st.selectbox("Capture", runs, key="capture", format_func=run_name) if runs else None
+
+
+def data_path(label, authorized, default, suffixes=()):
+    path = Path(st.text_input(label, str(authorized)))
+    if path == authorized:
+        return path
+    try:
+        if suffixes:
+            valid = path.resolve().parent == default.parent and path.suffix in suffixes
+        else:
+            valid = path.resolve().is_relative_to(default)
+        if valid and not path.is_symlink():
+            return path.resolve()
+    except (OSError, RuntimeError):
+        pass
+    st.warning(f"Using {authorized}. Authorize paths outside the default source directory at launch.")
+    return authorized
 
 
 def controls(state, args):
-    running = state["running"]
+    active = state["running"]
     with st.sidebar:
-        st.header("Live monitoring · shadow mode")
-        network = st.text_input("Docker network", state.get("network", live.NETWORK), disabled=running)
-        cidr = st.text_input("IPv4 CIDR", state.get("cidr", live.CIDR), disabled=running)
-        raw = st.text_input("Falco JSONL path", str(args.falco_log))
-        falco = Path(raw)
-        # Only the operator can authorize additional paths through CLI arguments.
-        if falco != args.falco_log and (falco.parent != live.FALCO.parent or
-                                       falco.suffix != ".jsonl" or falco.is_symlink()):
-            st.warning("Use /var/log/falco/*.jsonl or authorize another file with --falco-log.")
-            falco = args.falco_log
-        audit = st.checkbox("Include Falco audit telemetry")
-        fresh = st.checkbox("Since scan started", value=True, disabled=not running)
-        sync = st.checkbox("Sync live ML + Falco alerts to Wazuh feed")
-        wazuh = args.wazuh or live.WAZUH
-        show_wazuh = st.checkbox("Show Wazuh alerts", bool(args.wazuh or live.WAZUH.is_file()))
+        ui.section("Live Scan Controls", "Shadow mode")
+        network = st.text_input("Docker network", state.get("network", live.NETWORK), disabled=active)
+        cidr = st.text_input("IPv4 CIDR", state.get("cidr", live.CIDR), disabled=active)
+        a, b = st.columns(2)
+        start = a.button("Start Live Scan", key="start_scan", type="primary", width="stretch",
+                         disabled=bool(active or state.get("busy")))
+        draining = active and st.session_state.get("draining") == state.get("run_id")
+        stop = b.button("Stop Live Scan", key="stop_scan", disabled=not active or draining, width="stretch")
+        sync = st.toggle("Sync live alerts to Wazuh feed", help="Append new ML and non-audit Falco events during capture.")
+        a, b = st.columns([1.2, 1], vertical_alignment="bottom")
+        interval = a.selectbox("Refresh", [2] if active else [None, 5, 15, 60], disabled=active,
+                               format_func=lambda s: "Auto 2s" if s == 2 else f"{s}s" if s else "Manual")
+        b.button("Refresh now", width="stretch")
+        st.divider()
+        ui.section("Data Sources")
+        run = pick_run(state, args.run_dir)
+        falco = data_path("Falco JSONL path", args.falco_log, live.FALCO, (".jsonl",))
+        hide = st.toggle("Hide audit telemetry", value=True)
+        if active:
+            fresh = st.toggle("Since scan started", value=True)
+        else:
+            fresh = st.toggle("Limit logs to capture window", value=False,
+                              help="Restrict Falco and Wazuh by timestamp. Wazuh uses manager ingestion time.")
+        show = st.toggle("Show Wazuh alerts", value=bool(args.wazuh or live.WAZUH.is_file()))
+        wazuh = data_path("Wazuh alerts.json", args.wazuh or live.WAZUH, live.WAZUH, (".json", ".jsonl"))
+        folder = data_path("Trivy reports directory", args.reports_dir, REPORTS)
+        issues, findings = [], []
+        reports = trivy_reports(folder, issues, findings)
         try:
             checks = live.preflight(network, cidr, falco, wazuh)
         except CONTROL_ERRORS as exc:
             st.error(str(exc))
             checks = {}
-        if checks:
-            for name, label in (("ready", "ML scanner"), ("network", "Docker network"),
-                                ("privilege", "Capture privilege"), ("falco", "Falco log"),
-                                ("wazuh", "Wazuh log")):
-                st.caption(f"{label}: {'ready' if checks[name] else 'unavailable'}")
+        failed = not (checks.get("ready") and checks.get("falco") and
+                      (not show or checks.get("wazuh")) and reports)
         if state.get("busy"):
-            st.warning("Shadow runner already active or starting. Refresh to check status.")
-        left, right = st.columns(2)
-        start = left.button("Start Live Scan", disabled=bool(running or state.get("busy")))
-        stop = right.button("Stop Live Scan", disabled=not running)
+            st.warning("Scanner busy. Refresh before starting a scan.")
         try:
             if start:
-                state = live.start(network, cidr)
-                st.session_state["last_live"] = state["run_id"]
+                started = live.start(network, cidr)
+                st.session_state["last_live"] = started["run_id"]
                 st.rerun()
             if stop:
                 result = live.stop(expected_id=state["run_id"])
@@ -142,71 +113,35 @@ def controls(state, args):
                 st.rerun()
         except CONTROL_ERRORS as exc:
             st.error(str(exc))
-        if not checks.get("privilege") or start:
-            with st.expander("Enable scoped capture privileges", expanded=start):
-                st.caption("Run once on the VM as the trusted dashboard operator.")
-                st.code(live.sudo_setup(), language="bash")
-    return falco, audit, fresh, sync, wazuh if show_wazuh else None
-
-
-def stream(events, recent, falco, audit, since, wazuh):
-    issues = []
-    runtime = falco_tail(falco, issues, audit, since)
-    manager = wazuh_tail(wazuh, issues) if wazuh else []
-    if wazuh:
-        siem(wazuh, manager)
-    st.subheader("Combined alerts")
-    st.caption("Newest 150 · latest state per incident · Wazuh entries can mirror direct detections")
-    for issue in issues:
-        st.caption(issue)
-    rows = combined(events, recent, runtime, manager, since)
-    if rows:
-        st.dataframe(rows, hide_index=True, width="stretch")
-    else:
-        st.info("Waiting for timestamped detections.")
-    with st.expander(f"Falco runtime details · {len(runtime)}"):
-        if runtime:
-            st.dataframe(runtime, hide_index=True, width="stretch")
-        else:
-            st.caption("No matching Falco events.")
+            failed = True
+        with st.expander("Preflight & Setup Help", expanded=failed):
+            for key, name in (("network", "Docker network"), ("privilege", "Capture privilege"),
+                              ("files", "Runner and model"), ("falco", "Falco"), ("wazuh", "Wazuh")):
+                st.caption(f"{name} · {'ready' if checks.get(key) else 'unavailable'}")
+            st.caption(f"Trivy · {len(reports)} reports  /  Log checks verify read access only.")
+            st.caption("If capture privilege is unavailable, run once as the trusted VM operator:")
+            st.code(live.sudo_setup(), language="bash", wrap_lines=True)
+    return (run, interval, falco, not hide, fresh, sync, wazuh if show else None,
+            checks, reports, findings, issues)
 
 
 def main():
-    repo = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser()
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument("--wazuh", type=Path)
     parser.add_argument("--falco-log", type=Path, default=live.FALCO)
-    parser.add_argument("--reports-dir", type=Path, default=repo / "data" / "reports")
+    parser.add_argument("--reports-dir", type=Path, default=REPORTS)
     args = parser.parse_args()
-    st.set_page_config(page_title="Container IDS", layout="wide")
-    st.title("Container IDS")
-    st.sidebar.button("Refresh now")
+    st.set_page_config(page_title="Container Security SOC — Projet 13", layout="wide")
+    ui.setup()
     try:
         state = live.status()
     except CONTROL_ERRORS as exc:
         st.error(f"Live state unavailable: {exc}")
         state = {"running": False, "busy": True}
-    falco, audit, fresh, sync, wazuh = controls(state, args)
     active = state["running"]
-    root = repo / "results" / "real_traffic"
-    if active:
-        run = state["run_dir"]
-        st.session_state["last_live"] = state["run_id"]
-        interval = 2
-    else:
-        runs = sorted((p for p in root.glob("*") if p.is_dir()), reverse=True)
-        runs += sorted(live.RUNTIME.glob("runs/live_*/capture"), reverse=True)
-        if args.run_dir:
-            runs = [args.run_dir] + [p for p in runs if p != args.run_dir]
-        last = st.session_state.pop("last_live", None)
-        if last and last == state.get("run_id"):
-            runs = [state["run_dir"]] + [p for p in runs if p != state["run_dir"]]
-            st.session_state["capture"] = state["run_dir"]
-        run = st.sidebar.selectbox("Capture", runs, key="capture", format_func=lambda p:
-                                   p.parent.name if p.name == "capture" else p.name) if runs else None
-        interval = st.sidebar.selectbox("Refresh", [None, 5, 15, 60],
-                                        format_func=lambda s: f"{s} seconds" if s else "Manual")
+    (run, interval, falco, audit, fresh, sync, wazuh, checks,
+     reports, findings, report_issues) = controls(state, args)
 
     @st.fragment(run_every=interval)
     def render():
@@ -215,54 +150,68 @@ def main():
         except CONTROL_ERRORS as exc:
             st.warning(f"Unable to refresh scanner status: {exc}")
             return
+        sync_note = "Last 20 lines"
         if active and sync:
             try:
                 sent = live.forward(state, falco)
-                st.caption(f"Wazuh feed · {sent} new records this refresh")
+                sync_note = f"Feed sync · {sent} appended this refresh"
             except CONTROL_ERRORS as exc:
                 st.warning(f"Feed sync: {exc}")
         if active and (not now["running"] or now["run_id"] != state["run_id"]):
             st.rerun()
+
+        capture = snapshot(run, include_raw=True) if run else (None, {}, [], 0, [], ["No capture selected"])
+        manifest = capture[1]
+        issues = [*report_issues, *capture[-1]]
+        since = until = None
+        scope = "all log times"
+        if active and fresh:
+            since, scope = now["started"], "since scan start"
+        elif fresh:
+            since, until = epoch(manifest.get("capture_start")), epoch(manifest.get("capture_end"))
+            if not since or not until:
+                st.warning("Capture window unavailable. Showing all log times.")
+                since = until = None
+            else:
+                scope = "capture window"
+
+        fs, ws = Counter(), Counter()
+        fs["available"] = live._readable(falco)
+        ws["available"] = bool(wazuh and live._readable(wazuh))
+        runtime = (falco_tail(falco, issues, audit, since, 500, until=until, stats=fs)
+                   if fs["available"] else [])
+        manager = (wazuh_tail(wazuh, issues, since=since, until=until, stats=ws, limit=500)
+                   if ws["available"] else [])
+        logs = runtime, manager, fs, ws
+        mode = f"REPLAY MODE • {run_name(run)}"
         if active:
-            phase = "Draining" if st.session_state.get("draining") == now["run_id"] else "Running"
-            st.write(f"{phase} · PID {now['pid']} · {now['elapsed']} s · refresh 2 s")
-        else:
-            st.write("Idle" if not now.get("busy") else "Scanner busy")
-        if now.get("run_dir"):
-            with st.expander("Scanner log · last 20 lines"):
-                st.text(str(now["run_dir"]))
-                st.code(now["log"] or "Waiting for runner output.")
-        since = now["started"] if active and fresh else None
-        if not run:
-            st.info("No recorded runs. Supply --run-dir to watch a capture directory.")
-            stream([], [], falco, audit, since, wazuh)
-            return
-        st.caption(f"{run} · latest state per incident · IDS times UTC")
-        flows, manifest, events, count, recent, warnings = snapshot(run)
-        drops = manifest.get("kernel_capture_drops")
-        if manifest.get("capture_statistics_available") is False:
-            drops = None
-        metrics = [
-            ("Flows", flows), ("Alerts", count),
-            ("Alert rate", f"{count / flows:.2%}" if flows else None),
-            ("Incidents", len(events)), ("Open", sum(e["status"] != "closed" for e in events)),
-            ("Kernel drops", drops),
-        ]
-        for col, (label, value) in zip(st.columns(len(metrics)), metrics):
-            col.metric(label, value if value is not None else "—")
-        for message in warnings:
-            st.warning(message)
-        if manifest:
-            with st.expander("Capture details"):
-                st.json(manifest)
-        st.caption("High: port sweep · Low: single-port burst · Review: multi-port burst. "
-                   "High-rate HTTP clients can trigger bursts.")
-        triage(events)
-        stream(events, recent, falco, audit, since, wazuh)
-        charts(recent)
+            phase = "DRAINING" if st.session_state.get("draining") == now["run_id"] else "LIVE CAPTURE"
+            mode = f"{phase} • {timedelta(seconds=now['elapsed'])} • PID {now['pid']}"
+        ready = active or checks.get("ready")
+        def log_status(name, stats):
+            if not stats["available"]:
+                return name, "unavailable", "amber"
+            return name, views.last_seen(stats), "amber" if active and stats["last"] < now["started"] else "green"
+        ui.header(mode, active, [
+            ("ML Scanner", "running" if active else "ready" if ready else "check setup",
+             "green" if ready else "amber"),
+            log_status("Falco", fs),
+            log_status("Wazuh", ws) if wazuh else ("Wazuh", "off", "gray"),
+            ("Trivy", f"{len(reports)} reports", "green" if reports else "amber"),
+        ])
+        overview, network, siem, baseline, diagnostics = st.tabs(views.TABS, key="soc_workspace")
+        with overview:
+            views.overview(capture, logs, reports, scope, since if active else None)
+        with network:
+            views.network(capture[2], capture[4])
+        with siem:
+            views.siem(logs, wazuh, since, until, scope)
+        with baseline:
+            views.baseline(reports, findings)
+        with diagnostics:
+            views.diagnostics(run, manifest, now, issues, sync_note)
 
     render()
-    baseline(args.reports_dir)
 
 
 if __name__ == "__main__":

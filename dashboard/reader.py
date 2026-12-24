@@ -3,6 +3,7 @@
 import csv
 import json
 import math
+import re
 from collections import Counter, deque
 from datetime import datetime, timezone
 from heapq import nlargest
@@ -67,7 +68,7 @@ def priority(event):
     return "Review"
 
 
-def snapshot(run: Path, limit=1000):
+def snapshot(run: Path, limit=1000, include_raw=False):
     warnings = []
     flows = flow_count(run / "flows.csv", warnings)
     try:
@@ -96,6 +97,8 @@ def snapshot(run: Path, limit=1000):
         for key in ("anomaly_score", "detection_latency_sec"):
             value = row.get(key)
             alert[key] = value if isinstance(value, (float, int)) and math.isfinite(value) else None
+        if include_raw:
+            alert["_raw"] = row
         recent.append(alert)
     return flows, manifest, list(latest.values()), count, list(recent), warnings
 
@@ -136,50 +139,99 @@ def epoch(value):
         return 0
 
 
-def falco_tail(path, warnings, include_audit=False, since=None, limit=100):
-    rows = []
-    for event in records(path, warnings, reverse=True):
+def falco_tail(path, warnings, include_audit=False, since=None, limit=100, *, until=None, stats=None):
+    rows = deque(maxlen=limit)
+    for event in records(path, warnings, reverse=stats is None):
         if not event.get("rule") or not event.get("priority"):
             continue
         if not include_audit and event["rule"] in AUDIT:
             continue
-        if since is not None and epoch(event.get("time")) < since:
+        if not in_window(event.get("time"), since, until, stats):
             continue
         row = {key: event.get(key) for key in ("time", "rule", "priority", "tags", "output")}
         for key, field in (("container", "container.name"), ("proc", "proc.name"),
                            ("cmdline", "proc.cmdline"), ("dest_ip", "fd.sip")):
             row[key] = nested(event.get("output_fields"), field)
+        if stats is not None:
+            stats["total"] += 1
+            classify(stats, row["rule"], row["output"])
+            row["_raw"] = event
         rows.append(row)
-        if len(rows) >= limit:
+        if stats is None and len(rows) >= limit:
             break
-    return rows
+    return list(reversed(rows)) if stats is not None else list(rows)
 
 
-def combined(events, alerts, falco, wazuh, since=None, limit=150):
+def in_window(value, since, until, stats):
+    ts = epoch(value)
+    if stats is not None:
+        stats["last"] = max(stats["last"], ts)
+    return (since is None or ts >= since) and (until is None or 0 < ts <= until)
+
+
+def classify(stats, rule, output):
+    """Display-only, independent topic counts. The same alert can match both."""
+    text = f"{rule} {output}".lower()
+    if re.search(r"/etc/(shadow|passwd)|sensitive file|docker[. ]sock|unauthori[sz]ed|credential", text):
+        stats["access"] += 1
+    if re.search(r"\bshell\b|binary dir|new binary|package manager|package install|"
+                 r"\b(apt-get|dpkg|yum|apk add)\b|binary tamper", text):
+        stats["execution"] += 1
+
+
+def attribution(events):
+    names = {}
+    for event in events:
+        name = nested(event, "src_container.container_name")
+        if name and event.get("src_ip"):
+            names.setdefault(event["src_ip"], set()).add(name)
+    return {ip: next(iter(values)) for ip, values in names.items() if len(values) == 1}
+
+
+def level_name(level):
+    return ("Critical" if level >= 12 else "High" if level >= 10 else
+            "Review" if level >= 5 else "Low" if level >= 3 else "Info")
+
+
+def combined(events, alerts, falco, wazuh, since=None, limit=150, source="All", severity="All"):
+    names = attribution(events)
+    priorities = {"emergency": "Critical", "alert": "Critical", "critical": "Critical",
+                  "error": "High", "warning": "Review", "notice": "Low"}
+
     def items():
         for e in events:
-            yield (e.get("last_flow_end") or e.get("opened_at_utc"), "ML incident",
-                   nested(e, "src_container.container_name"), priority(e),
-                   f"{e.get('trigger_rule')} · {e.get('status')} · {e.get('src_ip')}")
+            yield (e.get("last_flow_end") or e.get("opened_at_utc"), "ML IDS", priority(e),
+                   nested(e, "src_container.container_name"), e.get("trigger_rule"),
+                   f"{e.get('status')} · {e.get('src_ip')} · {e.get('unique_dst_ports', '—')} ports", e)
         for a in alerts:
-            yield (a.get("detected_at_utc") or a.get("flow_end"), "ML flow", None,
-                   f"Score {a.get('anomaly_score')}", f"{a.get('src_ip')} → {a.get('dst_ip')}:{a.get('dsport')}")
+            score = a.get("anomaly_score")
+            yield (a.get("detected_at_utc") or a.get("flow_end"), "ML IDS",
+                   "Review" if (score or 0) >= 100 else "Low", names.get(a.get("src_ip")),
+                   "Flow anomaly", f"{a.get('src_ip')} → {a.get('dst_ip')}:{a.get('dsport')} · "
+                   + (f"score {score:.4g}" if score is not None else "score unavailable"), a)
         for f in falco:
-            yield f["time"], "Falco", f["container"], f["priority"], f["rule"]
+            yield (f["time"], "Falco", priorities.get(str(f["priority"]).lower(), "Info"),
+                   f["container"], f["rule"], f["cmdline"] or f["output"] or f["priority"], f)
         for w in wazuh:
-            yield (w["timestamp"], "Wazuh", w["container"], f"Level {w['level']}",
-                   f"{w['rule']} · {w['description']}")
+            yield (w["timestamp"], "Wazuh", level_name(w["level"]), w["container"],
+                   f"{w['rule']} · L{w['level']}", w["description"], w)
 
-    timed = ((epoch(t), src, container, severity, message) for t, src, container, severity, message in items())
-    rows = nlargest(limit, (r for r in timed if r[0] and (since is None or r[0] >= since)), key=lambda r: r[0])
-    return [{"UTC": datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="milliseconds"),
-             "Source": src, "Container": container, "Severity / score": level, "Detection": message}
-            for t, src, container, level, message in rows]
+    def filtered():
+        for t, src, sev, container, rule, summary, row in items():
+            if source not in ("All", src) or severity not in ("All", sev):
+                continue
+            ts = epoch(t)
+            if ts and (since is None or ts >= since):
+                yield dict(Time=datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f"),
+                           Source=src, Severity=sev, Container=container, Rule=rule, Summary=summary,
+                           raw=row.get("_raw", row))
+    return nlargest(limit, filtered(), key=lambda r: r["Time"])
 
 
-def wazuh_tail(path, warnings, source=None, minimum=0):
-    recent = []
-    for row in records(path, warnings, reverse=True):
+def wazuh_tail(path, warnings, source=None, minimum=0, *, since=None, until=None, stats=None,
+               limit=100, search=""):
+    recent = deque(maxlen=limit)
+    for row in records(path, warnings, reverse=stats is None):
         rule = row.get("rule")
         if isinstance(rule, dict):
             kind = wazuh_source(rule)
@@ -187,20 +239,32 @@ def wazuh_tail(path, warnings, source=None, minimum=0):
                 level = int(rule.get("level", 0))
             except (TypeError, ValueError):
                 level = 0
+            if not in_window(row.get("timestamp"), since, until, stats):
+                continue
             if (source and source != kind) or level < minimum:
                 continue
             data = row.get("data")
             container = (nested(data, "src_container.container_name")
                          or nested(data, "output_fields.container.name"))
-            recent.append(dict(timestamp=row.get("timestamp"), source=kind, level=level,
-                               rule=str(rule.get("id")), container=container,
-                               description=rule.get("description"), location=row.get("location")))
-            if len(recent) == 100:
+            event = dict(timestamp=row.get("timestamp"), source=kind, level=level,
+                         rule=str(rule.get("id")), container=container,
+                         description=rule.get("description"), location=row.get("location"))
+            if search and search.casefold() not in " ".join(map(str, event.values())).casefold():
+                continue
+            if stats is not None:
+                stats["total"] += 1
+                stats[kind] += 1
+                stats[(event["rule"], level)] += 1
+                if kind == "Falco Runtime":
+                    classify(stats, nested(data, "rule"), event["description"])
+                event["_raw"] = row
+            recent.append(event)
+            if stats is None and len(recent) == limit:
                 break
-    return recent
+    return list(reversed(recent)) if stats is not None else list(recent)
 
 
-def trivy_reports(folder, warnings):
+def trivy_reports(folder, warnings, findings=None):
     rows = []
     try:
         paths = sorted(folder.iterdir())
@@ -219,9 +283,18 @@ def trivy_reports(folder, warnings):
             if not isinstance(report, dict) or not isinstance(report.get("Results"), list):
                 raise ValueError("expected Trivy Results array")
             counts = Counter()
+            details = []
             for result in report["Results"]:
                 for item in result.get("Vulnerabilities") or []:
-                    counts[str(item.get("Severity")).upper()] += 1
+                    severity = str(item.get("Severity") or "UNKNOWN").upper()
+                    counts[severity] += 1
+                    if findings is not None:
+                        details.append({"Image": report.get("ArtifactName") or path.stem, "Severity": severity,
+                                        "CVE": item.get("VulnerabilityID"), "Package": item.get("PkgName"),
+                                        "Installed": item.get("InstalledVersion"), "Fixed Version": item.get("FixedVersion"),
+                                        "Title": item.get("Title")})
+            if findings is not None:
+                findings.extend(details)
             rows.append({"Report": path.name, "Image": report.get("ArtifactName"),
                          "Findings": sum(counts.values()), "Critical": counts["CRITICAL"],
                          "High": counts["HIGH"], "Medium": counts["MEDIUM"], "Low": counts["LOW"],
