@@ -1,0 +1,25 @@
+services:
+  wazuh-manager:
+    image: wazuh/wazuh-manager:4.14.11
+    mem_limit: 512m
+    memswap_limit: 512m
+    network_mode: none
+    # The nested alerts bind makes stock init skip seeding the entire logs tree.
+    # Seed missing defaults without overwriting existing logs. Keep Filebeat down.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        cp -an /var/ossec/data_tmp/permanent/var/ossec/logs/. /var/ossec/logs/
+        chown wazuh:wazuh /var/ossec/logs/alerts
+        chmod 0750 /var/ossec/logs/alerts
+        touch /etc/services.d/filebeat/down
+        exec /init
+    volumes:
+      - ./config/ossec.conf:/wazuh-config-mount/etc/ossec.conf:ro
+      - ./config/local_rules.xml:/wazuh-config-mount/etc/rules/local_rules.xml:ro
+      - ./config/local_internal_options.conf:/wazuh-config-mount/etc/local_internal_options.conf:ro
+      - ./feed:/ids-feeds/live:ro
+      - ./runtime/alerts:/var/ossec/logs/alerts
+      # Enable together with the optional localfile in ossec.conf:
+      # - /var/log/falco:/ids-feeds/falco-host:ro

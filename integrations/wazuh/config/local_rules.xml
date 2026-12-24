@@ -1,0 +1,112 @@
+<group name="container_lab,">
+  <!-- Source groups are assigned per rule to keep one XML document root. -->
+  <rule id="100100" level="0">
+    <decoded_as>json</decoded_as>
+    <field name="incident_id" type="pcre2">.+</field>
+    <field name="trigger_rule" type="pcre2">^(port_sweep|burst)$</field>
+    <description>IDS incident $(incident_id): $(trigger_rule)</description>
+    <group>container_ids,</group>
+  </rule>
+  <rule id="100110" level="10">
+    <if_sid>100100</if_sid>
+    <field name="trigger_rule" type="pcre2">^port_sweep$</field>
+    <status type="pcre2">^opened$</status>
+    <description>IDS port sweep opened: $(src_ip) ($(src_container.container_name)), ports=$(unique_dst_ports)</description>
+    <mitre><id>T1046</id></mitre>
+    <group>container_ids,</group>
+  </rule>
+  <rule id="100111" level="6">
+    <if_sid>100100</if_sid>
+    <field name="trigger_rule" type="pcre2">^port_sweep$</field>
+    <status type="pcre2">^closed$</status>
+    <description>IDS port sweep closed: $(src_ip) ($(src_container.container_name)), ports=$(unique_dst_ports), alerts=$(alert_count)</description>
+    <group>container_ids,</group>
+  </rule>
+  <rule id="100120" level="7">
+    <if_sid>100100</if_sid>
+    <field name="trigger_rule" type="pcre2">^burst$</field>
+    <status type="pcre2">^opened$</status>
+    <field name="unique_dst_ports" type="pcre2">^([2-9]|[1-9][0-9]+)$</field>
+    <description>IDS multi-port burst opened: $(src_ip) ($(src_container.container_name)), ports=$(unique_dst_ports)</description>
+    <group>container_ids,</group>
+  </rule>
+  <rule id="100121" level="4">
+    <if_sid>100100</if_sid>
+    <field name="trigger_rule" type="pcre2">^burst$</field>
+    <status type="pcre2">^opened$</status>
+    <field name="unique_dst_ports" type="pcre2">^1$</field>
+    <description>IDS single-port burst opened: $(src_ip) ($(src_container.container_name)), ports=$(unique_dst_ports)</description>
+    <group>container_ids,</group>
+  </rule>
+  <rule id="100122" level="3">
+    <if_sid>100100</if_sid>
+    <field name="trigger_rule" type="pcre2">^burst$</field>
+    <status type="pcre2">^closed$</status>
+    <description>IDS burst closed: $(src_ip) ($(src_container.container_name)), ports=$(unique_dst_ports), alerts=$(alert_count)</description>
+    <group>container_ids,</group>
+  </rule>
+  <rule id="100130" level="3">
+    <decoded_as>json</decoded_as>
+    <regex type="pcre2" negate="yes">"incident_id"\s*:</regex>
+    <field name="anomaly_score" type="pcre2">^[0-9]</field>
+    <field name="src_ip" type="pcre2">.+</field>
+    <description>IDS flow $(src_ip) to $(dst_ip):$(dsport), score=$(anomaly_score)</description>
+    <group>container_ids,</group>
+  </rule>
+  <rule id="100131" level="5">
+    <if_sid>100130</if_sid>
+    <field name="anomaly_score" type="pcre2">^[1-9][0-9]{2,}(\.[0-9]+)?$</field>
+    <description>IDS high-score flow $(src_ip) to $(dst_ip):$(dsport), score=$(anomaly_score)</description>
+    <group>container_ids,</group>
+  </rule>
+
+  <rule id="100200" level="0">
+    <decoded_as>json</decoded_as>
+    <field name="rule" type="pcre2">.+</field>
+    <field name="priority" type="pcre2">.+</field>
+    <field name="output" type="pcre2">.+</field>
+    <description>Falco $(priority): $(rule)</description>
+    <group>falco,container_security,</group>
+  </rule>
+  <rule id="100201" level="0">
+    <if_sid>100200</if_sid>
+    <field name="rule" type="pcre2">^Audit Container (Process Exec|Network Connect)$</field>
+    <description>Falco telemetry suppressed: $(rule)</description>
+    <group>falco,container_security,</group>
+  </rule>
+  <rule id="100210" level="12">
+    <if_sid>100200</if_sid>
+    <field name="priority" type="pcre2">(?i)^(emergency|alert|critical)$</field>
+    <field name="rule" type="pcre2" negate="yes">^Audit Container (Process Exec|Network Connect)$</field>
+    <description>Falco $(priority): $(rule), container=$(output_fields.container.name), process=$(output_fields.proc.cmdline)</description>
+    <group>falco,container_security,</group>
+  </rule>
+  <rule id="100211" level="10">
+    <if_sid>100200</if_sid>
+    <field name="priority" type="pcre2">(?i)^error$</field>
+    <field name="rule" type="pcre2" negate="yes">^Audit Container (Process Exec|Network Connect)$</field>
+    <description>Falco $(priority): $(rule), container=$(output_fields.container.name), process=$(output_fields.proc.cmdline)</description>
+    <group>falco,container_security,</group>
+  </rule>
+  <rule id="100212" level="8">
+    <if_sid>100200</if_sid>
+    <field name="priority" type="pcre2">(?i)^warning$</field>
+    <field name="rule" type="pcre2" negate="yes">^Audit Container (Process Exec|Network Connect)$</field>
+    <description>Falco $(priority): $(rule), container=$(output_fields.container.name), process=$(output_fields.proc.cmdline)</description>
+    <group>falco,container_security,</group>
+  </rule>
+  <rule id="100213" level="6">
+    <if_sid>100200</if_sid>
+    <field name="priority" type="pcre2">(?i)^notice$</field>
+    <field name="rule" type="pcre2" negate="yes">^Audit Container (Process Exec|Network Connect)$</field>
+    <description>Falco $(priority): $(rule), container=$(output_fields.container.name), process=$(output_fields.proc.cmdline)</description>
+    <group>falco,container_security,</group>
+  </rule>
+  <rule id="100214" level="3">
+    <if_sid>100200</if_sid>
+    <field name="priority" type="pcre2">(?i)^(info|informational|debug)$</field>
+    <field name="rule" type="pcre2" negate="yes">^Audit Container (Process Exec|Network Connect)$</field>
+    <description>Falco $(priority): $(rule), container=$(output_fields.container.name), process=$(output_fields.proc.cmdline)</description>
+    <group>falco,container_security,</group>
+  </rule>
+</group>
